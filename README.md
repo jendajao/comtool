@@ -1,6 +1,6 @@
 # comtool：從 WSL 或 SSH remote 控制 Windows COM port
 
-收送 Windows 端 COM port（序列埠）的資料，並開放 TCP 連線，讓 PuTTY、Windows telnet、腳本可以**同時**連到同一個 console。另外提供 MCP server，讓 Claude Code 可以直接操作 COM port，並把檔案（例如 firmware image）傳到 TFTP 根目錄。
+收送 Windows 端 COM port（序列埠）的資料，並開放 TCP 連線，讓 PuTTY、Windows telnet、腳本可以**同時**連到同一個 console。另外提供 MCP server，讓 Claude Code 可以直接操作 COM port，並把檔案（例如 firmware image）傳到 TFTP 根目錄。另外可以透過本機 Windows 接 DUT 的網路卡（NIC2）轉發，讓 Claude 用 curl 存取 DUT 的 web／HTTPS 等 TCP 服務。
 
 支援兩種工作方式，MCP server 會自動判斷：
 
@@ -8,6 +8,25 @@
 |---|---|---|
 | **WSL 模式** | 本機 Windows 的 WSL2 | 同一台 Windows |
 | **SSH 模式** | build server（用 VSCode Remote-SSH 或一般 ssh 登入都可以） | 你的本機 Windows（不需要 WSL） |
+
+## 應用環境
+
+以下稱 Claude Code 執行的機器為 **remote host**，接著 DUT 的本機 Windows 為 **local host**。
+
+| 項目 | 環境與限制 |
+|---|---|
+| local host（本機 Windows） | DUT 接在這台：COM port 接 DUT 的 console，NIC2 直連 DUT；NIC1 接公司內網，用來 SSH 到 build server。只有一位使用者。不安裝驅動程式、不需要系統管理員權限，只用 Windows 內建的 PowerShell 5.1／OpenSSH；SSH 模式另外需要 Windows 版 Python。 |
+| NIC2（接 DUT 的網路卡） | 設在 DUT 的子網路，可能同時設多個 IPv4 位址（各接不同子網路的 DUT），**都不設 gateway**，所以只連得到同一個子網路的位址。只接 DUT、不接公司內網，防火牆關閉。介面名稱建議用純英文（例如 `test`）。 |
+| remote host：SSH 模式 | build server，**多人共用**，Ubuntu 20.04（curl 7.68、Python 3.8），只能經由 SSH 連回 local host。 |
+| remote host：WSL 模式 | local host 上的 WSL2，NAT 網路（localhostForwarding 預設開啟）。WSL 不能直接連 DUT：封包的來源是 WSL 的 172.x，DUT 沒有 gateway，回覆送不回來。 |
+| DUT | 種類、firmware 都不固定，web 介面都支援 TLS 1.2。帳號密碼不進 repo，使用時由 Claude 請你輸入。 |
+| 共同限制 | 只用 Python 標準函式庫與 Windows 內建工具，不引入第三方套件；程式要能在 Python 3.8 上執行。 |
+
+## 設計目標
+
+1. 從 remote host 控制 local host 的 COM port，存取 DUT 的 console CLI（MCP 工具 `com_*`）。
+2. 從 remote host 主動傳送檔案到 local host（`com_put_file`，寫入 TFTP 根目錄，見「傳檔（TFTP）」）。
+3. remote host 透過 local host 轉發，主動存取 DUT 的網路介面（`net_open`／`net_close`，見「存取 DUT 網路介面（net_open）」）。
 
 ## 為什麼需要這個工具
 
@@ -18,28 +37,89 @@
 
 ## 架構
 
-```
-WSL 模式（全部在同一台 Windows 上）：
-  Claude Code ─stdio─ comtool_mcp.py ─unix─▶ <repo>/comtool.sock ◀─ comhub.py（WSL，由 MCP 自動啟動後長駐）
-                                                                      ├─▶ comd.py COMx（按需啟動，監聽 127.0.0.1:700N）
-                                                                      │     └─stdio─▶ powershell.exe bridge.ps1 ─▶ COMx
-                                                                      └─▶ 傳檔：寫入 /mnt/<槽>/<TFTP 根目錄>
-  comsend / PuTTY / telnet ─TCP 127.0.0.1:700N─▶ comd.py（可同時連線）
+**WSL 模式**（全部在同一台 Windows 上）：
 
-SSH 模式（Claude Code 在 build server，COM port 在本機 Windows）：
-  build server                                       本機 Windows
-  comtool_mcp.py ─┐                                  comhub.py（Windows 原生 Python，長駐，監聽 127.0.0.1:7000）
-  comput ─────────┴─unix─▶ <repo>/comtool.sock         │ ① 啟動並監看 ssh.exe（tunnel）
-                    （sshd 依 hub 的 ssh -R 建立）       ▼
-                    sshd ◀════ SSH 連線（TCP 22）════ ssh.exe ─TCP─▶ 127.0.0.1:7000（hub）
-                                                     hub ├─▶ comd.py COMx（按需啟動，監聽 127.0.0.1:700N）
-                                                         │     └─stdio─▶ powershell.exe bridge.ps1 ─▶ COMx
-                                                         └─▶ 傳檔：寫入 TFTP 根目錄（例如 D:\fw_image）
-                                                     PuTTY / telnet ─TCP 127.0.0.1:700N─▶ comd.py
+```mermaid
+flowchart LR
+    subgraph WIN["本機 Windows"]
+        subgraph WSL["WSL2"]
+            CC["Claude Code"] -- stdio --> MCP["comtool_mcp.py"]
+            MCP -- unix --> SOCK["repo/comtool.sock"]
+            SOCK --> HUB["comhub.py<br/>由 MCP 自動啟動後長駐"]
+            HUB -- 按需啟動 --> COMD["comd.py COMx<br/>監聽 127.0.0.1:700N"]
+            HUB -- 傳檔 --> TFTP["TFTP 根目錄<br/>例如 /mnt/d/tftp"]
+            CS["comsend"]
+        end
+        COMD -- "stdio（WSL interop）" --> BR["powershell.exe bridge.ps1"]
+        BR --> COM(["COMx"])
+        PT["PuTTY / telnet"]
+    end
+    CS -- "TCP 127.0.0.1:700N" --> COMD
+    PT -- "TCP 127.0.0.1:700N（可同時連線）" --> COMD
 ```
+
+**SSH 模式**（Claude Code 在 build server，COM port 在本機 Windows）：
+
+```mermaid
+flowchart LR
+    subgraph BS["build server"]
+        MCP["comtool_mcp.py"] -- unix --> SOCK["repo/comtool.sock<br/>sshd 依 hub 的 ssh -R 建立"]
+        PUT["comput"] -- unix --> SOCK
+        SOCK --> SSHD["sshd"]
+    end
+    subgraph WIN["本機 Windows"]
+        HUB["comhub.py<br/>Windows 原生 Python，長駐<br/>監聽 127.0.0.1:7000"]
+        HUB -- "① 啟動並監看（tunnel）" --> SSH["ssh.exe"]
+        SSH -- "TCP 127.0.0.1:7000" --> HUB
+        HUB -- 按需啟動 --> COMD["comd.py COMx<br/>監聽 127.0.0.1:700N"]
+        COMD -- stdio --> BR["powershell.exe bridge.ps1"]
+        BR --> COM(["COMx"])
+        HUB -- 傳檔 --> TFTP["TFTP 根目錄<br/>例如 D:\fw_image"]
+        PT["PuTTY / telnet"] -- "TCP 127.0.0.1:700N" --> COMD
+    end
+    SSH == "SSH 連線（TCP 22，ssh.exe 主動連出）" ==> SSHD
+```
+
+圖中的 `repo/` 指 repo 所在的目錄（SSH 模式是 build server 上的 repo 路徑）。
 
 - hub 是長駐的程式，comd 平常不執行：`com_open` 時才由 hub 啟動 comd，comd 再啟動 bridge 開啟 COM port；`com_close` 時由 hub 結束。
 - client（MCP、comput）只連 `comtool.sock` 這一個入口，comd 的 `700N` 只在 hub 那台機器上監聽。傳檔、控制請求、多個 COM port 的 console 都送到 hub，由 hub 依請求內容分派；SSH 模式下它們是同一條 SSH 連線裡的不同 channel。
+
+存取 DUT 網路介面（`net_open`）時，路徑多了 MCP 前面的 `net-*.sock` 與 hub 後面的 NIC2（詳見「存取 DUT 網路介面（net_open）」）：
+
+**SSH 模式**：
+
+```mermaid
+flowchart LR
+    subgraph BS["build server"]
+        CURL["curl --unix-socket"] -- unix --> NS["repo/net-IP-port.sock"]
+        NS --> MCP["comtool_mcp.py"]
+        MCP -- unix --> SOCK["repo/comtool.sock"]
+    end
+    subgraph WIN["本機 Windows"]
+        HUB["comhub.py<br/>檢查 NIC2 子網路"]
+    end
+    SOCK == "SSH tunnel" ==> HUB
+    HUB -- "TCP，bind NIC2 位址" --> DUT(["DUT"])
+```
+
+**WSL 模式**：
+
+```mermaid
+flowchart LR
+    subgraph WIN["本機 Windows"]
+        subgraph WSL["WSL2"]
+            CURL["curl --unix-socket"] -- unix --> NS["repo/net-IP-port.sock"]
+            NS --> MCP["comtool_mcp.py"]
+            MCP -- unix --> SOCK["repo/comtool.sock"]
+            SOCK --> HUB["comhub.py<br/>檢查 NIC2 子網路<br/>監聽 127.0.0.1:N"]
+        end
+        NB["powershell.exe netbridge.ps1<br/>net_open～net_close 期間長駐"]
+    end
+    HUB -- "stdio：OPEN 編號 來源 IP DUT IP port" --> NB
+    NB -- "TCP，bind NIC2 位址" --> DUT(["DUT"])
+    NB -. "TCP 127.0.0.1:N 反向連回（localhostForwarding），資料走這條" .-> HUB
+```
 
 各程式在兩種模式下的執行位置與職責：
 
@@ -51,6 +131,7 @@ SSH 模式（Claude Code 在 build server，COM port 在本機 Windows）：
 | hub（comhub.py） | WSL（Linux 的 Python），由 MCP 自動啟動後長駐；自己監聽 `comtool.sock` | 本機 Windows（Windows 原生 Python），需要時雙擊 `start_comtool.bat` 啟動，之後長駐；監聽 `127.0.0.1:7000` | 依請求啟動／結束 comd、轉送 console、接收傳檔；SSH 模式下還要執行並監看 ssh.exe（tunnel） |
 | comd.py | WSL（Linux 的 Python），由 hub 按需啟動 | 本機 Windows（Windows 原生 Python），由 hub 按需啟動 | 監聽 `127.0.0.1:700N`，啟動 bridge，廣播 console 資料並寫 log |
 | bridge.ps1（powershell.exe） | 本機 Windows（comd 透過 WSL interop 啟動，是 Windows 程序） | 本機 Windows，由 comd 啟動 | 實際開啟 COM port 的程式 |
+| netbridge.ps1（powershell.exe） | 本機 Windows（`net_open` 時由 hub 透過 WSL interop 啟動，長駐到 `net_close`） | 不使用（hub 自己連 DUT） | 從 NIC2 連 DUT，再反向連回 WSL 的 hub 轉送資料 |
 
 | 檔案 | 說明 |
 |---|---|
@@ -58,17 +139,20 @@ SSH 模式（Claude Code 在 build server，COM port 在本機 Windows）：
 | `comd.py` | daemon（WSL 或 Windows 原生 Python 都能跑）。啟動 `bridge.ps1`，監聽 TCP，把 COM port 收到的資料廣播給所有 client 並寫入 log。 |
 | `comhub.py` | hub（WSL 或 Windows 原生 Python 都能跑）。管理 comd 的啟動與結束、把 console 轉給 MCP、接收傳檔寫入 TFTP 根目錄。 |
 | `start_comtool.bat` | SSH 模式在本機 Windows 啟動 hub 的批次檔，需要時雙擊執行。沒有個人設定，大家共用。 |
-| `comhub.ini` | SSH 模式的個人設定（build server 的帳號、IP、repo 路徑、TFTP 根目錄），由 Claude 安裝時產生，`comhub.py` 讀取。每個人都不同，列在 `.gitignore`。 |
+| `comhub.ini` | SSH 模式的個人設定（build server 的帳號、IP、repo 路徑、TFTP 根目錄、NIC2 的介面名稱），由 Claude 安裝時產生，`comhub.py` 讀取。每個人都不同，列在 `.gitignore`。 |
 | `hubclient.py` | 共用模組（不是獨立執行的程式）。`comtool_mcp.py`、`comput` import 它來連 hub，負責自動判斷模式與錯誤提示；`comhub.py` 也用它的協定部分。 |
 | `comsend` | 輔助工具（除錯用，見「輔助：除錯與自動化」）。送出一行指令，等幾秒後印出回應（直接連 comd，SSH 模式下在 build server 上不能用）。 |
 | `comput` | 輔助工具（自動化用，見「輔助：除錯與自動化」）。把檔案傳到 hub 的 TFTP 根目錄，功能和 MCP 的 `com_put_file` 相同。 |
 | `comtool_mcp.py` | MCP server，給 Claude Code 使用（見下方「MCP server」段落）。只用 Python 標準函式庫。 |
 | `INSTALL.md` | 安裝指南：WSL 模式、SSH 模式（build server 端與 Windows 端）；可請 Claude Code 依指南安裝。 |
+| `netbridge.ps1` | WSL 模式存取 DUT 網路介面用的 Windows 端腳本，由 hub 啟動。從 NIC2 連 DUT，再經 localhostForwarding 反向連回 hub。 |
 | `comtool.sock` | MCP 連 hub 的入口（Unix Domain Socket，權限 0600）。WSL 模式由 hub 建立；SSH 模式由 sshd 依 hub 的 `ssh -R` 請求建立。 |
+| `net-<IP>-<port>.sock` | `net_open` 時由 MCP 建立的 DUT 網路入口（Unix Domain Socket，權限 0600），一個目標（IP + port）一個，curl 用 `--unix-socket` 連；`net_close` 或 MCP 結束時刪除。 |
 | `log/COMx.log` | COM port 收到的所有原始資料（附加寫入）。在 comd 執行的機器上。 |
 | `log/COMx.pid` | comd 執行中時存在，內容為 `<pid> <tcp_port> <baud>`；comd 結束時自動刪除。 |
 | `log/COMx.comd.out` | 由 hub 啟動的 comd 的執行訊息（READY、client 連線紀錄、錯誤訊息）。 |
-| `log/comhub.log` | hub 的執行紀錄（啟動、comd 啟動／結束、傳檔，SSH 模式下還有 tunnel 的建立、斷線、重連）。 |
+| `log/comhub.log` | hub 的執行紀錄（啟動、comd 啟動／結束、傳檔、`net_open`／`net_close` 與每次連 DUT 的目標和結果，SSH 模式下還有 tunnel 的建立、斷線、重連）。 |
+| `log/netbridge.out` | WSL 模式 netbridge 的執行訊息（READY、錯誤訊息）。 |
 
 ## 連線步驟與流程（SSH 模式）
 
@@ -99,6 +183,9 @@ repo = /home/jenda/tools/comtool   ; build server 上的 repo 路徑
 
 [hub]
 tftp_root =                        ; TFTP 根目錄，留空表示自動讀 tftpd64.ini
+
+[net]
+nic = test                         ; NIC2 的介面名稱（接 DUT 的網路卡），建議用純英文
 ```
 
 - Claude 依 INSTALL.md 安裝時，會在 build server 的 repo 目錄產生 `comhub.ini`：帳號取 `$USER`、IP 取 `$SSH_CONNECTION` 的 server 位址、repo 路徑取 repo 的實際路徑。你用 `scp -r` 把 repo 複製到 Windows 時會一起帶過去，**不用自己編輯**；以後更新時也一樣，不會被覆蓋成空白。
@@ -106,7 +193,12 @@ tftp_root =                        ; TFTP 根目錄，留空表示自動讀 tftp
 - 只有 tftpd64.ini 讀不到時，才需要自己在 Windows 那份 `comhub.ini` 填 `tftp_root`（或請 Claude 在 build server 那份填好再複製）。
 - `start_comtool.bat` 只做三件事：找 Python（先試 `py -3`，再試 `python`）、執行 `comhub.py`、hub 結束後 `pause`，讓錯誤訊息留在畫面上。`comhub.py` 會讀同一個目錄的 `comhub.ini`，命令列參數（`--ssh`、`--tftp-root`）優先；找不到 `comhub.ini` 時會顯示要填哪些欄位後結束。
 - 帳號與 IP 都在 `comhub.ini` 裡，不需要 ssh config。
-- WSL 模式的 hub 會忽略 `comhub.ini` 的 `[ssh]`，只讀 `tftp_root`；repo 裡留著 SSH 模式的 `comhub.ini` 也不影響 WSL 模式。
+- WSL 模式的 hub 會忽略 `comhub.ini` 的 `[ssh]`，只讀 `tftp_root` 與 `[net] nic`；repo 裡留著 SSH 模式的 `comhub.ini` 也不影響 WSL 模式。
+- `[net] nic` 只有要存取 DUT 網路介面（`net_open`）時才需要填。Claude 在 build server 上查不到 Windows 的介面名稱，所以要你自己填 Windows 那份 `comhub.ini`（或告訴 Claude，讓它在 build server 那份填好再複製）。在本機 Windows 的 PowerShell 執行下面的指令，**位址在 DUT 子網路、Gateway 是空的**那一張就是 NIC2：
+  ```powershell
+  Get-NetIPConfiguration | ForEach-Object { [pscustomobject]@{ Name = $_.InterfaceAlias; IPv4 = ($_.IPv4Address.IPAddress -join ', '); Prefix = ($_.IPv4Address.PrefixLength -join ', '); Gateway = ($_.IPv4DefaultGateway.NextHop -join ', '); Status = $_.NetAdapter.Status } } | Format-Table -AutoSize
+  ```
+- NIC2 的介面名稱**建議改成純英文**（在「網路連線」裡重新命名，例如 `test`、`dut`）。PowerShell 5.1 與 Windows 命令列預設用 cp950，中文名稱容易在傳遞時變成亂碼。hub 的查詢不把介面名稱放進命令列，中文名稱照理也能用，只是比較不保險。找不到這個名稱的介面時，`net_open` 會失敗並列出有 IPv4 的介面。
 - 執行後會開一個 console 視窗，顯示 hub 與 tunnel 的紀錄（同時寫進 `log/comhub.log`）。關閉視窗或按 Ctrl+C 就會結束 hub，並一併結束它啟動的 ssh.exe。
 - 要同時連多台 build server 時，直接執行 `comhub.py` 並重複指定 `--ssh 帳號@IP:<repo>/comtool.sock`。
 
@@ -116,17 +208,36 @@ tftp_root =                        ; TFTP 根目錄，留空表示自動讀 tftp
 >
 > **WSL 模式不需要這個步驟**：WSL 模式沒有 tunnel，MCP 會在需要時自動在背景啟動 WSL 上的 hub。
 
-```
-本機 Windows                                                   build server
-你 ─雙擊─▶ start_comtool.bat ─▶ python comhub.py（讀 comhub.ini 的帳號、IP、repo 路徑；hub，視窗保持開啟）
-hub ─啟動─▶ ssh.exe（背景、不開視窗）══① TCP 22，金鑰登入═════▶ sshd
-                    ② 請求：「請在 <repo>/comtool.sock 開一個入口，轉回 127.0.0.1:7000」
-                       └─ 失敗（comtool.sock 已存在）→ hub 另開一條 ssh 執行清理程式：
-                            連得上，而且收到 hub 的問候訊息 → 其他 hub 正在使用，不動它，稍後再試
-                            其他情況（沒有人監聽、沒有回應）→ 視為殘留，刪除後重試 ②
-                    ③ 成功：sshd 以你的身分建立 comtool.sock（0600），開始監聽
-hub 監看 ssh.exe：每 15 秒送一次 keepalive，連續 3 次沒有回應（約 45 秒）ssh.exe 就結束，
-                  hub 再從 ① 重來（間隔從 5 秒開始加倍，最長 60 秒）
+```mermaid
+sequenceDiagram
+    actor U as 你
+    box 本機 Windows
+        participant BAT as start_comtool.bat
+        participant HUB as hub（comhub.py）
+        participant SSH as ssh.exe
+    end
+    box build server
+        participant SSHD as sshd
+    end
+    U->>BAT: 雙擊
+    BAT->>HUB: python comhub.py（讀 comhub.ini 的帳號、IP、repo 路徑，視窗保持開啟）
+    HUB->>SSH: 啟動（背景、不開視窗）
+    SSH->>SSHD: ① TCP 22，金鑰登入
+    SSH->>SSHD: ② 請在 repo/comtool.sock 開一個入口，轉回 127.0.0.1:7000
+    alt 失敗：comtool.sock 已存在
+        HUB->>SSHD: 另開一條 ssh 執行清理程式
+        alt 連得上，而且收到 hub 的問候訊息
+            Note over SSHD: 其他 hub 正在使用，不動它，稍後再試
+        else 沒有人監聽、沒有回應
+            Note over SSHD: 視為殘留，刪除後重試 ②
+        end
+    else ③ 成功
+        Note over SSHD: 以你的身分建立 comtool.sock（0600），開始監聽
+    end
+    loop hub 監看 ssh.exe
+        SSH->>SSHD: 每 15 秒送一次 keepalive
+    end
+    Note over HUB,SSHD: 連續 3 次沒有回應（約 45 秒）ssh.exe 就結束，<br/>hub 再從 ① 重來（間隔從 5 秒開始加倍，最長 60 秒）
 ```
 
 - ①～③ 和斷線後的重建都是 hub 自動進行的，不需要再操作。
@@ -142,14 +253,24 @@ hub 監看 ssh.exe：每 15 秒送一次 keepalive，連續 3 次沒有回應（
 
 以下是 Claude 每呼叫一次 com_* 工具時，連線經過的路徑：
 
-```
-build server                                 本機 Windows
-MCP ─① connect comtool.sock─▶ sshd
-                               │② 在 SSH 連線上開一個 channel
-                               └══════════▶ ssh.exe（由 hub 啟動）─③ connect 127.0.0.1:7000─▶ hub
-MCP ◀════════════════ ④ hub 送出問候訊息 ═════════════════════════════════════ hub
-MCP ═════════════════ ⑤ 送出請求（list / open / put / attach …）═══════════▶ hub ─▶ comd（127.0.0.1:700N）／TFTP 目錄
-MCP ◀════════════════ ⑥ 回應 ═════════════════════════════════════════════════ hub
+```mermaid
+sequenceDiagram
+    box build server
+        participant MCP as MCP（comtool_mcp.py）
+        participant SSHD as sshd
+    end
+    box 本機 Windows
+        participant SSH as ssh.exe（由 hub 啟動）
+        participant HUB as hub
+        participant T as comd／TFTP 目錄
+    end
+    MCP->>SSHD: ① connect comtool.sock
+    SSHD->>SSH: ② 在 SSH 連線上開一個 channel
+    SSH->>HUB: ③ connect 127.0.0.1:7000
+    HUB-->>MCP: ④ 問候訊息
+    MCP->>HUB: ⑤ 請求（list / open / put / attach …）
+    HUB->>T: 依請求處理（連 comd 的 127.0.0.1:700N，或寫入 TFTP 目錄）
+    HUB-->>MCP: ⑥ 回應
 ```
 
 - ① 之前，MCP 會先檢查 `comtool.sock` 的擁有者是不是自己。
@@ -159,18 +280,43 @@ MCP ◀════════════════ ⑥ 回應 ════�
 
 ### C2. com_open／com_close 時 hub 與 comd 的動作
 
-```
-com_open COM1：
-MCP ─open─▶ hub ─① 啟動─▶ comd.py COM1 ─② 監聽 127.0.0.1:7001
-                                      └─③ 啟動─▶ powershell bridge.ps1 ─④ 開啟 COM1，stderr 輸出「OPENED」
-                             comd ⑤ 寫入 log/COM1.pid
-       hub ⑥ 看到 pidfile，回應 ok
-MCP ─attach─▶ hub ─⑦ connect 127.0.0.1:7001─▶ comd   （之後 hub 在兩條連線之間原樣轉送）
+**com_open COM1**：
 
-com_close COM1：
-MCP ─close─▶ hub ─① 結束 comd → bridge 的 stdin 被關閉 → bridge 關閉 COM1 後結束
-                 ② 刪除 pidfile
-                 ③ 找出並結束殘留的 comd／bridge（這個 repo 的、COM1 的）
+```mermaid
+sequenceDiagram
+    participant MCP
+    participant HUB as hub
+    participant COMD as comd.py COM1
+    participant BR as powershell bridge.ps1
+    MCP->>HUB: open COM1
+    HUB->>COMD: ① 啟動
+    Note over COMD: ② 監聽 127.0.0.1:7001
+    COMD->>BR: ③ 啟動
+    Note over BR: ④ 開啟 COM1
+    BR-->>COMD: stderr 輸出「OPENED」
+    Note over COMD: ⑤ 寫入 log/COM1.pid
+    Note over HUB: ⑥ 看到 pidfile
+    HUB-->>MCP: ok
+    MCP->>HUB: attach COM1
+    HUB->>COMD: ⑦ connect 127.0.0.1:7001
+    Note over MCP,COMD: 之後 hub 在兩條連線之間原樣轉送
+```
+
+**com_close COM1**：
+
+```mermaid
+sequenceDiagram
+    participant MCP
+    participant HUB as hub
+    participant COMD as comd.py COM1
+    participant BR as powershell bridge.ps1
+    MCP->>HUB: close COM1
+    HUB->>COMD: ① 結束 comd
+    COMD--xBR: stdin 被關閉
+    Note over BR: 關閉 COM1 後結束
+    Note over HUB: ② 刪除 log/COM1.pid
+    Note over HUB: ③ 找出並結束殘留的 comd／bridge（這個 repo 的、COM1 的）
+    HUB-->>MCP: ok
 ```
 
 - comd 已經在執行時（例如上次沒有 `com_close`，或你手動執行的 comd），`com_open` 會跳過 ①～⑥，直接 attach。
@@ -199,6 +345,7 @@ MCP ─close─▶ hub ─① 結束 comd → bridge 的 stdin 被關閉 → bri
 - 每個人的 `comtool.sock` 都在自己 repo 的目錄下，同事的 MCP 只會連到他自己的那一個。
 - `comtool.sock` 是 Unix Domain Socket，權限 0600（sshd 建立時就是 0600，WSL 上的 hub 也會設成 0600），其他使用者連線時會被拒絕（Permission denied）。
 - MCP 連線前也會檢查 `comtool.sock` 的擁有者是自己。
+- `net_open` 建立的 `net-*.sock` 也在自己的 repo 目錄下，權限 0600。
 - hub 的清理程式只刪除擁有者是自己、而且沒有 hub 回應的 socket，不會搶走另一個正在使用中的 hub（例如你另一台電腦上的 hub）的入口。
 - 這只防誤用，不防刻意的攻擊（例如 build server 的 root）。如果改用 `COMTOOL_HUB=tcp:<port>` 轉送 TCP port，build server 上任何人都連得到，就沒有這層保護。
 
@@ -223,6 +370,8 @@ Claude 碰不到它執行環境以外的地方，也不能重開自己的 sessio
 | 安裝或更新 `comtool_mcp.py`／`hubclient.py` 後 | **重開 Claude Code 的 session**，`com_*` 工具才會出現或更新 |
 | 只有環境檢查失敗時 | 修改 `/etc/wsl.conf`（interop）或 `.wslconfig`（localhostForwarding）後，在 Windows 執行 `wsl --shutdown` 重新啟動 WSL（會中斷 WSL 裡的 Claude） |
 
+| 第一次（要存取 DUT 網路介面時） | 確認哪一張網卡是 NIC2：Claude 會用 `powershell.exe` 列出介面，請你指出接 DUT 的那一張，再由 Claude 寫進 `comhub.ini` 的 `[net] nic` |
+
 除此之外不需要手動設定：Windows 端不用安裝任何東西，hub 也由 MCP 自動啟動。
 
 **SSH 模式**
@@ -232,6 +381,7 @@ Claude 碰不到它執行環境以外的地方，也不能重開自己的 sessio
 | 第一次 | 安裝 Windows 版 Python 3.8 以上 |
 | 第一次、每次更新 | 把 repo 複製到 Windows（`scp -r`，指令見 INSTALL.md）；Claude 產生的個人設定 `comhub.ini` 會一起帶過去 |
 | 只有 tftpd64.ini 讀不到時 | 在 Windows 那份 `comhub.ini` 填 `tftp_root` |
+| 第一次（要存取 DUT 網路介面時） | 在 Windows 那份 `comhub.ini` 填 `[net] nic`（NIC2 的介面名稱，查法見「A. 一次性設定」），然後重新雙擊 `start_comtool.bat` |
 | 第一次 | 設定用金鑰登入 build server：先手動 `ssh 帳號@IP` 登入一次接受 host key；金鑰有 passphrase 的話要啟用 ssh-agent 並 `ssh-add` |
 | 第一次（從舊版升級時） | 拿掉 `~\.ssh\config` 裡舊的 `RemoteForward .../comtool.sock` |
 | **每次要用 comtool 之前** | **雙擊 `start_comtool.bat`，並讓視窗保持開啟** |
@@ -242,7 +392,7 @@ Claude 碰不到它執行環境以外的地方，也不能重開自己的 sessio
 comtool 主要是給 Claude Code 使用的工具：
 
 1. **SSH 模式**：先在本機 Windows 雙擊 `start_comtool.bat`（見「B.」）。WSL 模式不需要這一步。
-2. 在 Claude Code 對話中用一般的話請 Claude 操作，例如「列出 COM port」「開 COM1，baud 9600」「送 show version」「把 build/fw.bin 傳到 TFTP」「關掉 COM1」。Claude 會呼叫 MCP 的 `com_*` 工具（見「MCP server」）。
+2. 在 Claude Code 對話中用一般的話請 Claude 操作，例如「列出 COM port」「開 COM1，baud 9600」「送 show version」「把 build/fw.bin 傳到 TFTP」「關掉 COM1」「打開 192.168.10.1 的網頁，看 firmware 版本」。Claude 會呼叫 MCP 的 `com_*`、`net_*` 工具（見「MCP server」）。
 
 comd、comsend、PuTTY、comput 這些不經過 Claude 的操作是輔助用途，見後面的「輔助：除錯與自動化」。
 
@@ -271,6 +421,89 @@ TFTP 根目錄依下列順序決定，hub 啟動時會寫進 `log/comhub.log`，
 4. tftpd64 的設定檔 `tftpd64.ini` 的 `BaseDirectory`（在 `Program Files\Tftpd64` 等常見位置自動尋找）
 
 WSL 上的 hub 收到 Windows 路徑（例如 `D:\tftp`）時，會自動轉成 `/mnt/d/tftp`。
+
+## 存取 DUT 網路介面（net_open）
+
+> **目前只實作 SSH 模式**；WSL 模式（netbridge.ps1）尚未實作，WSL 上的 `net_open` 會回報尚未支援。
+
+remote host 連不到 DUT（SSH 模式隔著公司內網，WSL 模式隔著 NAT，DUT 又沒有 gateway），所以由 local host 從 NIC2 代為連線，再把資料轉回 remote host。只處理由 remote host 發起、連到 DUT 的 TCP 連線，主要用途是 Claude 用 curl 操作 DUT 的 web 介面。
+
+### 使用方式
+
+Claude 在測試開始時呼叫 `net_open`，結束時呼叫 `net_close`，跟 `com_open`／`com_close` 一樣，不是每條連線開關一次：
+
+```
+net_open(host="192.168.10.1")             # ports 預設 [80, 443]
+→ 建立 <repo>/net-192.168.10.1-80.sock、<repo>/net-192.168.10.1-443.sock
+
+curl --unix-socket <repo>/net-192.168.10.1-443.sock -k https://192.168.10.1/
+curl --unix-socket <repo>/net-192.168.10.1-80.sock  http://192.168.10.1/
+
+net_close()                               # 刪除所有 net-*.sock，hub 停止接受連線
+```
+
+- 一個目標（IP + port）一個 socket，要連的 port 在 `net_open` 時指定；之後要加別的 port 或別台 DUT，再呼叫一次 `net_open` 即可，已經建立的會沿用。
+- curl 以外的工具也能用，例如 `nc -U <socket>`、Python 的 `socket.AF_UNIX`。
+
+### 為什麼不需要 --proxy
+
+用 `--unix-socket` 時，curl **不用** URL 裡的 IP 連線，只連那個本機的 socket 檔案；URL 的 IP 只用來填 Host header，scheme（http／https）決定要不要做 TLS（TLS 直接在 socket 上進行）。所以 build server 跟 DUT 不在同一個子網路也沒關係，build server 的路由完全不會用到。
+
+也因為這樣，不用 SOCKS5 proxy：curl 7.84 以前不能把 Unix socket 當 SOCKS proxy，而 build server（Ubuntu 20.04）的 curl 是 7.68；改用 TCP port 當 proxy 的話，共用的 build server 上其他人也連得到。
+
+### 一條連線的流程
+
+兩種模式的 client 端（curl、`net-*.sock`、MCP）完全相同，差別只在 local host 上由誰連 DUT。
+
+**SSH 模式**：
+
+1. curl 連 `net-<IP>-<port>.sock`，MCP 收到連線，對 hub 送出這個 socket 對應的 `connect` 請求（經 `comtool.sock`，跟其他請求一樣是 SSH 連線裡的一個 channel）。
+2. Windows 上的 hub 檢查目標在 NIC2 的子網路內，用同一個子網路的 NIC2 位址 bind 後連 DUT（逾時 5 秒）。
+3. 連上後 hub 回 ok，之後在兩邊之間原樣轉送；任一方向結束只關閉該方向的寫入（支援半關閉）。
+
+**WSL 模式**：WSL 上的 hub 連不到 DUT，所以 `net_open` 時 hub 會在 WSL 的 `127.0.0.1` 開一個 port N 監聽，啟動長駐的 Windows 腳本 `netbridge.ps1`：
+
+1. netbridge 啟動時先連一次 `127.0.0.1:N`（經 localhostForwarding 到 WSL 的 hub），確認反向連線可用後才回報 READY（最多重試 5 秒；hub 最多等 15 秒）。
+2. 有連線時，hub 檢查子網路，經 netbridge 的 stdin 送出 `OPEN <編號> <NIC2 位址> <DUT IP> <port>`。
+3. netbridge 用指定的 NIC2 位址 bind 後連 DUT，連上就連回 `127.0.0.1:N`、送出編號；hub 依編號對上等待中的請求，之後原樣轉送（每條連線一條獨立的 TCP，不需要多工）。連不上時 netbridge 在 stdout 回報 `FAIL <編號> <原因>`。hub 等 netbridge 連回或回報最多 10 秒。
+4. `net_close` 時 hub 關閉 netbridge 的 stdin，netbridge 隨即結束（還在轉送的連線一起斷掉）。hub 結束或當掉時 stdin 也會被關閉，netbridge 不會殘留；`net_open`／`net_close` 也會清除這個 repo 殘留的 netbridge。
+
+### 可以連的目標：NIC2 的子網路
+
+不維護 allow list，可以連的目標由 NIC2 決定：
+
+- hub 在 `net_open` 時查出 NIC2（`comhub.ini` 的 `[net] nic`）的所有 IPv4 位址與 prefix，快取到 `net_close` 為止。換 DUT、改了 NIC2 的 IP，就 `net_close` 再 `net_open`。
+- 目標必須是 IPv4 位址，在 NIC2 某個位址的子網路內（子網路重疊時取 prefix 最長的），而且不是該子網路的網路位址、廣播位址，也不是 NIC2 自己的位址；否則 `net_open` 直接失敗，不建立 socket。
+- 連線時一律 bind 同一個子網路的 NIC2 位址，確保封包從 NIC2 送出。只靠 bind 不夠：本機開了網際網路連線共用之類的功能時，Windows 會啟用 IP 轉送，所以子網路檢查一定要做。
+
+### HTTPS 與登入
+
+- DUT 都支援 TLS 1.2，curl 用預設值即可，DUT 多半是自簽憑證，要加 `-k`。遇到 `curl: (35)` 握手失敗（DUT 只支援 TLS 1.0／1.1）時，加 `--tlsv1.0 --ciphers DEFAULT@SECLEVEL=0` 再試。只支援 3DES 或 RC4 的 DUT 連不上：Ubuntu 20.04 的 OpenSSL 沒有這兩種 cipher。
+- DUT 的帳號密碼不進 repo，也不寫進任何文件；需要登入時，由 Claude 請你輸入。
+- build server 是共用機器，Claude **不會**把密碼放在 curl 的命令列參數（例如 `-u user:pass`、`-d 'password=...'`），其他使用者用 `ps` 看得到；改從 stdin（`-d @-`）或權限 0600 的暫存檔（`-K <檔案>`）讀，用完刪除。跟 `com_send` 一樣，你輸入的密碼會留在 Claude Code 的對話紀錄裡。
+- 各種 DUT 的登入方式不同（form、cookie、token，有的在網頁的 JavaScript 裡先處理密碼），由 Claude 在使用時讀網頁分析。
+
+### 錯誤怎麼回報
+
+連 DUT 失敗時，MCP 只能關閉 curl 的連線，curl 看到的是 `(56) Recv failure: Connection reset by peer`、`(52) Empty reply from server` 或 SSL 錯誤，看不出原因。所以 `net_open` 會先對每個 port 試連一次並回報結果；之後的失敗由 MCP 記錄，重複呼叫 `net_open` 時一起回報，hub 也會寫進 `log/comhub.log`。
+
+| 情況 | reason | 什麼時候發現 |
+|---|---|---|
+| 還沒 `net_open`（hub 的網路存取已關閉） | `not_open` | 連線時；MCP 關閉連線並記錄 |
+| 目標不在 NIC2 任一子網路內，或不是 IPv4 | `not_allowed` | `net_open` 直接失敗，不建立 socket |
+| DUT 拒絕連線 | `refused` | `net_open` 試連時回報；之後發生就記錄 |
+| DUT 無法到達 | `unreachable` | 同上 |
+| 連 DUT 逾時（5 秒）；WSL 模式 netbridge 10 秒內沒有連回或回報 | `timeout` | 同上 |
+| hub 連不上（tunnel 中斷、hub 沒執行） | （hubclient 的錯誤訊息） | 同上 |
+
+### 限制
+
+- **只支援 TCP、由 remote host 發起的連線**：不支援 UDP（SNMP 等），也不支援 DUT 主動連出（syslog、SNMP trap 等）；TFTP 升級仍由 `com_put_file` 與本機的 tftpd64 處理。
+- **目標只能用 IPv4 位址**：不支援 IPv6 與主機名稱。
+- **不會自動跟隨跨 port 的轉址**：一個 socket 只對應一個 port，`curl -L` 從 http 轉到 https 時，仍會把 TLS 送進 80 port 的 socket 而失敗。Claude 要看回應的 `Location`，換成對應的 socket 再送。
+- **不會執行網頁上的 JavaScript**：curl 只拿得到網頁原始碼，大量使用 JavaScript 的 web UI 由 Claude 讀網頁，找出背後的 CGI／API 直接呼叫。
+- **不轉送 L2／L3 封包**：要測 switch 本身的轉發行為，需要另外的設計。
+- **沒有自動關閉**：忘了 `net_close` 時，網路存取會一直開著，直到 hub 結束。
 
 ## MCP server（給 Claude Code 使用）
 
@@ -307,6 +540,8 @@ claude mcp add -s user comtool -- "$(command -v python3)" <repo 路徑>/comtool_
 | `com_log` | `port`、`bytes`=4000 | 讀 `log/COMx.log` 的最後一段，可看到 MCP 連線之前的輸出 |
 | `com_close` | `port`、`stop_daemon`=true | 中斷 MCP 連線；預設一併結束 comd，釋放 COM port |
 | `com_put_file` | `path`、`name` | 把檔案傳到 hub 的 TFTP 根目錄（見「傳檔（TFTP）」）；`path` 是 MCP 所在機器上的路徑 |
+| `net_open` | `host`、`ports`=[80, 443] | 開啟 DUT 網路存取：hub 查 NIC2、檢查 `host` 在 NIC2 的子網路內，MCP 為每個 port 建立 `<repo>/net-<host>-<port>.sock` 並試連一次（見「存取 DUT 網路介面（net_open）」）。已經開啟時加開新的 socket，並回報之前的連線錯誤 |
+| `net_close` | — | 刪除所有 `net-*.sock`，請 hub 關閉網路存取（WSL 模式一併結束 netbridge） |
 
 `com_send`、`com_read` 回傳內容的第一行是 `[狀態 秒數]`，狀態有四種（`com_put_file` 的狀態是 `uploaded`／`same`）：
 
@@ -322,6 +557,8 @@ claude mcp add -s user comtool -- "$(command -v python3)" <repo 路徑>/comtool_
 - `com_send` 的回傳會**包含送出前還沒讀過的輸出**（例如你從 telnet 操作的內容），不會漏掉；但 `expect` 只比對送出之後收到的資料。
 - 使用 `raw=true` 可以送控制字元，例如 `\x03`（Ctrl+C）、`\x11`（Ctrl+Q），或分頁時要按的 `g`、空白鍵。
 - 去掉 ANSI 碼的規則：游標定位碼換成換行，其他 CSI 序列刪除，`\r` 也刪除。這樣全螢幕的登入畫面也能讀成一行一行的文字。
+- `net_open` 回傳的第一行也是 `[狀態 秒數]`（`open`，或 NIC2／子網路檢查失敗時是錯誤），接著是 NIC2 的子網路、每個 socket 的路徑與試連結果（`ok`／`refused`／`unreachable`／`timeout`），以及 curl 的用法。
+- 用 `net-*.sock` 時：跨 port 的轉址（http 轉 https）要自己換 socket，不能靠 `curl -L`；DUT 的密碼不放在 curl 的命令列參數；`curl: (35)` 時加 `--tlsv1.0 --ciphers DEFAULT@SECLEVEL=0`。這些也會寫在工具說明裡，讓 Claude 照做。
 
 ### 生命週期
 
@@ -331,6 +568,9 @@ claude mcp add -s user comtool -- "$(command -v python3)" <repo 路徑>/comtool_
 - hub 長駐：在 WSL 模式由 MCP 在背景啟動，之後一直執行；在 SSH 模式由你雙擊 `start_comtool.bat` 啟動，執行期間負責維持 tunnel（斷線自動重建），關閉視窗就結束。
 - SSH 模式的 hub 結束時，會一併結束它啟動的 ssh.exe。hub 如果是被強制結束（例如工作管理員），ssh.exe 可能還在，仍然會把連線轉到 `127.0.0.1:7000`；新的 hub 啟動後可以直接接手，不影響使用。新的 hub 的清理程式會發現入口已經連到自己（問候訊息裡帶有 hub 的識別碼），就不會重複建立 tunnel，只會定期確認入口還在。
 - 你手動執行的 `comd` 也會寫 pidfile，所以 `com_list`、`com_open`、`com_close` 一樣看得到、管得到它（要在 hub 同一台機器、同一個 repo 目錄）。
+- `net-*.sock` 屬於 MCP：MCP 結束（Claude Code 的 session 結束）時會關閉並刪除；已經建立的 curl 連線不受影響，之後要再連就重新 `net_open`。另一個 session 對同一個目標 `net_open` 時，由新的 session 接手那個 socket；舊的 session 結束時會先確認檔案還是自己建立的（比對 inode）才刪除。
+- 網路存取的狀態屬於 hub：MCP 結束時不會自動關閉，要 `net_close` 才會關閉（或 hub 結束）。
+- WSL 模式的 netbridge 只在 `net_open`～`net_close` 期間執行，跟著 hub 結束。
 
 ## 輔助：除錯與自動化（不經過 Claude）
 
@@ -480,11 +720,20 @@ Get-Content -Wait $env:LOCALAPPDATA\comtool\log\COM3.log         # SSH 模式：
 | VSCode「輸出 → Remote - SSH」出現 `remote port forwarding failed` | ssh config 還留著舊的 `RemoteForward <repo>/comtool.sock ...`。現在 tunnel 由 hub 建立，請把它拿掉。 |
 | `com_put_file` 回傳「TFTP 根目錄未設定」 | hub 找不到 tftpd64.ini，SSH 模式請在 `comhub.ini` 填 `tftp_root`；WSL 模式請設定環境變數 `COMTOOL_TFTP_ROOT`（或 `comhub.py --tftp-root <路徑>`），然後重新啟動 hub。 |
 | `com_put_file` 回傳「被其他程式使用中」 | tftpd64 正在傳送同名的檔案給設備。等傳完再重傳，或改用其他檔名。 |
+| `net_open` 回傳「找不到介面」 | `comhub.ini` 的 `[net] nic` 沒有填，或名稱跟 Windows 的介面名稱不符。錯誤訊息會列出有 IPv4 的介面；改好後 SSH 模式要重新雙擊 `start_comtool.bat`。名稱是中文的話，建議改成純英文（見「A. 一次性設定」）。 |
+| `net_open` 回傳 `not_allowed` | 目標不在 NIC2 任一個 IPv4 位址的子網路內，或是網路位址、廣播位址、NIC2 自己。確認 DUT 的 IP 與 NIC2 的設定；改過 NIC2 的 IP 後要 `net_close` 再 `net_open`。 |
+| curl 出現 `(56) Recv failure`、`(52) Empty reply from server`、SSL 錯誤，或連線馬上被關閉 | 連 DUT 失敗了，curl 看不到原因。再呼叫一次 `net_open` 看試連結果與之前的錯誤，或看 `log/comhub.log`。常見原因是 DUT 沒開這個 port（`refused`）、DUT 沒接好或 IP 不對（`unreachable`／`timeout`）。 |
+| curl 出現 `(35)`，握手失敗 | DUT 只支援 TLS 1.0／1.1，加 `--tlsv1.0 --ciphers DEFAULT@SECLEVEL=0` 再試。 |
+| `curl -L` 轉址後失敗 | 轉址到不同的 port（例如 http 轉 https），但 curl 仍連同一個 socket。看回應的 `Location`，改用對應 port 的 socket 再送。 |
+| curl 出現 `(7) Couldn't connect`，或找不到 `net-*.sock` | 還沒 `net_open`，或 socket 已經被 `net_close`／MCP 結束刪除了，重新 `net_open`。 |
+| WSL 模式 `net_open` 回報 netbridge 啟動失敗、連不回 hub | localhostForwarding 失效（例如 Windows 睡眠喚醒後）。先 `net_close` 再 `net_open`；還是不行就在 Windows 執行 `wsl --shutdown` 重新啟動 WSL（會中斷 WSL 裡的 Claude）。netbridge 的訊息在 `log/netbridge.out`。 |
 
 ## 安全性
 
 - TCP 只監聽 `127.0.0.1`，區域網路上的其他電腦連不進來。
 - comd 與 Windows hub 的 TCP 連線**沒有驗證**：本機任何程式都能連上並操作設備的 console，或寫檔到 TFTP 根目錄（只能寫進根目錄本身，檔名有限制）。
 - SSH 模式下，build server 上的入口是 Unix Domain Socket（0600），其他使用者連不到（見「防止誤連」）；資料經過 SSH 加密。
-- 設備的密碼或金鑰不要寫進這個目錄的任何檔案。
+- 存取 DUT 網路介面時，hub 只連 NIC2 子網路內的位址，而且 bind NIC2 的位址，不會變成從 build server 連進公司內網或其他網路的跳板。
+- WSL 模式 netbridge 反向連回 WSL 的 `127.0.0.1:N` 沒有驗證（只用編號對應連線）；前提是本機 Windows 只有一位使用者。
+- 設備的密碼或金鑰不要寫進這個目錄的任何檔案。DUT 的帳密使用時才由 Claude 請你輸入，也不會放在 curl 的命令列參數（見「HTTPS 與登入」）。
 - 透過 MCP 的 `com_send` 送出的密碼會留在 Claude Code 的對話紀錄裡（設備畫面上只會顯示 `*`）。

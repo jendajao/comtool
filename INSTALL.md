@@ -157,7 +157,7 @@ export COMTOOL_TFTP_ROOT='D:\tftp'
 
 ### 7. 產生 `comhub.ini`（SSH 模式，Claude 代勞）
 
-`comhub.ini` 是 SSH 模式的個人設定（build server 的帳號、IP、repo 路徑），由本機 Windows 的 hub 讀取。它列在 `.gitignore`，不會進 repo；在 build server 的 repo 目錄產生後，使用者在 W1 用 `scp -r` 複製 repo 時會一起帶到 Windows。
+`comhub.ini` 是 SSH 模式的個人設定（build server 的帳號、IP、repo 路徑、TFTP 根目錄、NIC2 的網路卡名稱），由本機 Windows 的 hub 讀取。它列在 `.gitignore`，不會進 repo；在 build server 的 repo 目錄產生後，使用者在 W1 用 `scp -r` 複製 repo 時會一起帶到 Windows。
 
 這一步可以單獨執行（使用者輸入「請依照 INSTALL.md 幫我產生 comhub.ini」時）。
 
@@ -178,9 +178,16 @@ repo = <$REPO>
 
 [hub]
 tftp_root =        ; TFTP 根目錄，留空表示自動讀 tftpd64.ini
+
+[net]
+nic =              ; 接 DUT 的網路卡（NIC2）名稱，建議用純英文；只有存取 DUT 網路介面時需要
 ```
 
 - `tftp_root` 預設留空。使用者知道 tftpd64.ini 讀不到（或要用別的目錄）時，再填 Windows 路徑，例如 `D:\fw_image`。
+- `nic`（**👤 使用者手動**確認）：Claude 在 build server 上查不到 Windows 的網路卡名稱。要存取 DUT 網路介面（`net_open`）時，請使用者在本機 Windows 的 PowerShell 執行下面的指令，找出「位址在 DUT 子網路、Gateway 是空的」那一張，把名稱告訴 Claude 填進這裡（之後經 W1 帶到 Windows），或自己填 Windows 那份 `comhub.ini`。名稱建議改成純英文（中文名稱容易在 cp950 傳遞時變成亂碼）。不用 `net_open` 的話可以留空。
+  ```powershell
+  Get-NetIPConfiguration | ForEach-Object { [pscustomobject]@{ Name = $_.InterfaceAlias; IPv4 = ($_.IPv4Address.IPAddress -join ', '); Prefix = ($_.IPv4Address.PrefixLength -join ', '); Gateway = ($_.IPv4DefaultGateway.NextHop -join ', '); Status = $_.NetAdapter.Status } } | Format-Table -AutoSize
+  ```
 - 產生後告訴使用者填了哪些值，並提醒重做 W1 把它帶到 Windows。
 
 ## SSH 模式：Windows 端（👤 使用者手動）
@@ -251,6 +258,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
 
 - **重開 Claude Code 的 session**，在對話框輸入 `/mcp`，確認 `comtool` 是 connected。VS Code 內建的「MCP SERVERS」清單是 VS Code／Copilot 自己的設定，看不到 comtool。
 - 在 Claude Code 中呼叫 `com_list`，第一行會顯示 hub 的位置（WSL，或本機 Windows 經由 SSH 轉送）與 TFTP 根目錄。
+- DUT 網路存取（SSH 模式，`comhub.ini` 填了 `[net] nic`）：在 Claude Code 中請 Claude 對接在 NIC2 上的 DUT 呼叫 `net_open`（例如 `host=192.168.10.1`），試連結果應為 `ok`；再用回傳的 `curl --unix-socket ...` 取得 DUT 首頁，最後 `net_close`。Windows 那份 hub 是舊版時，`net_open` 會提示重做 W1。
 - 接硬體測試：在 Claude Code 中請 Claude 用 `com_open`／`com_send` 測試（SSH 模式要先雙擊 `start_comtool.bat`）。只測 comd 本身時（輔助用途），WSL 模式執行 `"$REPO/comd.py" COM3` 看到 `READY`，另開終端機 `"$REPO/comsend" COM3 "" 2`。用法詳見 [README.md](README.md)。
 
 ## 更新或搬移 repo

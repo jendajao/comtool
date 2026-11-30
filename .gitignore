@@ -4,3 +4,4 @@ __pycache__/
 *.pyc
 comtool.sock
 comhub.ini
+net-*.sock

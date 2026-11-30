@@ -6,16 +6,19 @@
   - SSH 模式：<repo>/comtool.sock 由本機 Windows 的 hub（start_comtool.bat）執行 ssh -R 建立，轉送回 hub
 對每個 COM port 維持一條 attach 連線（console 原始資料流），
 提供 com_list / com_open / com_send / com_read / com_log / com_close / com_put_file 工具。
-MCP server 結束時只關閉自己的連線，不會結束 comd。
+DUT 網路存取（net_open / net_close）：為每個目標在 <repo>/net-<IP>-<port>.sock 監聽（0600），
+curl 用 --unix-socket 連；每條連線請 hub 從 NIC2 連 DUT（hubclient.connect_net），再原樣轉送。
+MCP server 結束時只關閉自己的連線與 net-*.sock，不會結束 comd，也不會關閉 hub 的網路存取。
 """
-import json, os, re, sys, threading, time
+import collections, ipaddress, json, os, re, socket, stat, sys, threading, time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import hubclient  # noqa: E402
 from hubclient import norm_port  # noqa: E402
 
 BUF_MAX = 1 << 20
-SERVER_INFO = {"name": "comtool", "version": "1.1.0"}
+SERVER_INFO = {"name": "comtool", "version": "1.2.0"}
+HERE = os.path.dirname(os.path.realpath(__file__))
 
 
 def log(*a):
@@ -184,6 +187,129 @@ def get_conn(com):
     return c
 
 
+# ---------------------------------------------------------------- DUT 網路存取
+net_errors = collections.deque(maxlen=20)   # 上次 net_open 之後的連線錯誤
+listeners = {}                              # (host, port) → NetListener
+net_lock = threading.Lock()
+
+
+def _relay(a, b):
+    """雙向轉送（支援半關閉），兩個方向都結束後關閉兩條 socket。"""
+    def pump(src, dst):
+        clean_eof = False
+        try:
+            while True:
+                d = src.recv(65536)
+                if not d:
+                    clean_eof = True
+                    break
+                dst.sendall(d)
+        except OSError:
+            pass
+        how = socket.SHUT_WR if clean_eof else socket.SHUT_RDWR
+        for x, h in ((dst, how), (src, socket.SHUT_RD if clean_eof else socket.SHUT_RDWR)):
+            try:
+                x.shutdown(h)
+            except OSError:
+                pass
+
+    t = threading.Thread(target=pump, args=(b, a), daemon=True)
+    t.start()
+    pump(a, b)
+    t.join()
+    a.close()
+    b.close()
+
+
+class NetListener:
+    """在 <repo>/net-<host>-<port>.sock 監聽；每條連線請 hub 連 DUT 後原樣轉送。"""
+
+    def __init__(self, host, port):
+        self.host, self.port = host, port
+        self.path = os.path.join(HERE, f"net-{host}-{port}.sock")
+        try:
+            st = os.lstat(self.path)
+        except FileNotFoundError:
+            st = None
+        if st is not None:
+            if not stat.S_ISSOCK(st.st_mode):
+                raise RuntimeError(f"{self.path} 已存在而且不是 socket，請確認內容後手動刪除")
+            os.unlink(self.path)  # 殘留檔，或另一個 session 的 socket：由這個 session 接手
+        self.ls = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        old = os.umask(0o177)
+        try:
+            self.ls.bind(self.path)
+        finally:
+            os.umask(old)
+        os.chmod(self.path, 0o600)
+        self.ino = os.lstat(self.path).st_ino
+        self.ls.listen(16)
+        self.ls.settimeout(0.5)  # 從別的執行緒 close 不會喚醒 accept，用輪詢檢查 stop
+        self.stop = False
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while not self.stop:
+            try:
+                c, _ = self.ls.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._serve, args=(c,), daemon=True).start()
+
+    def _serve(self, c):
+        try:
+            dut, early = hubclient.connect_net(self.host, self.port)
+        except hubclient.HubError as e:
+            reason = getattr(e, "reason", "hub")
+            net_errors.append(f"{time.strftime('%H:%M:%S')} {self.host}:{self.port} {reason}：{e}")
+            log(f"connect {self.host}:{self.port} 失敗：{e}")
+            c.close()
+            return
+        c.settimeout(None)
+        try:
+            if early:
+                c.sendall(early)
+        except OSError:
+            c.close()
+            dut.close()
+            return
+        _relay(c, dut)
+
+    def close(self):
+        self.stop = True
+        try:
+            self.ls.close()
+        except OSError:
+            pass
+        try:
+            if os.lstat(self.path).st_ino == self.ino:
+                os.unlink(self.path)
+        except OSError:
+            pass
+
+
+def _probe(host, port):
+    try:
+        s, _ = hubclient.connect_net(host, port)
+        s.close()
+        return "ok"
+    except hubclient.NetError as e:
+        return f"{e.reason}（{e}）"
+    except hubclient.HubError as e:
+        return f"錯誤（{e}）"
+
+
+def close_listeners():
+    with net_lock:
+        items = list(listeners.values())
+        listeners.clear()
+    for l in items:
+        l.close()
+    return [l.path for l in items]
+
+
 # ---------------------------------------------------------------- 工具實作
 def t_com_list(args):
     resp, greet = hubclient.request({"cmd": "list"}, timeout=60)
@@ -287,6 +413,58 @@ def t_com_put_file(args):
             f"{r['size']} bytes, md5 {r['md5']}")
 
 
+def t_net_open(args):
+    t0 = time.monotonic()
+    try:
+        host = str(ipaddress.IPv4Address(str(args["host"]).strip()))
+    except ValueError:
+        raise RuntimeError(f"host 要是 DUT 的 IPv4 位址: {args.get('host')}")
+    ports = args.get("ports") or [80, 443]
+    if not isinstance(ports, list) or not all(isinstance(p, int) and 0 < p < 65536 for p in ports):
+        raise RuntimeError(f"ports 要是 1～65535 的整數陣列: {ports}")
+    ports = list(dict.fromkeys(ports))
+    resp, _ = hubclient.net_request({"cmd": "net_open", "host": host})
+    created = []
+    with net_lock:
+        for p in ports:
+            if (host, p) not in listeners:
+                listeners[(host, p)] = NetListener(host, p)
+                created.append(p)
+    out = [f"NIC2（{resp['nic']}）：{'、'.join(resp['addrs'])}；連 {host} 的來源位址 {resp['src']}", "socket："]
+    for p in ports:
+        l = listeners[(host, p)]
+        out.append(f"  {l.path}  port {p}：{_probe(host, p)}" + ("" if p in created else "（沿用）"))
+    others = sorted(k for k in listeners if k[0] != host or k[1] not in ports)
+    if others:
+        out.append("其他開著的 socket：" + "、".join(f"{h}:{p}" for h, p in others))
+    errs = list(net_errors)
+    net_errors.clear()
+    if errs:
+        out.append("上次 net_open 之後的連線錯誤：")
+        out += [f"  {e}" for e in errs]
+    out.append("用法：")
+    for p in ports:
+        path = listeners[(host, p)].path
+        if p == 443:
+            out.append(f"  curl -sS -k --unix-socket {path} https://{host}/")
+        else:
+            out.append(f"  curl -sS --unix-socket {path} http://{host}{'' if p == 80 else f':{p}'}/")
+    return f"[open {time.monotonic() - t0:.2f}s]\n" + "\n".join(out)
+
+
+def t_net_close(args):
+    t0 = time.monotonic()
+    paths = close_listeners()
+    net_errors.clear()
+    out = ["已刪除：" + "、".join(paths) if paths else "沒有開著的 net-*.sock"]
+    try:
+        resp, _ = hubclient.net_request({"cmd": "net_close"})
+        out.append(resp.get("message", "hub 已關閉 DUT 網路存取"))
+    except hubclient.HubError as e:
+        out.append(f"注意：沒有通知到 hub（{e}）；hub 的網路存取狀態會維持到下次 net_close 或 hub 結束")
+    return f"[closed {time.monotonic() - t0:.2f}s]\n" + "\n".join(out)
+
+
 PORT = {"type": "string", "description": "Windows COM port，例如 COM3"}
 STRIP = {"type": "boolean", "default": True, "description": "去掉 ANSI 跳脫碼（游標定位換成換行）"}
 TOOLS = [
@@ -337,6 +515,24 @@ TOOLS = [
      {"type": "object", "required": ["port"], "properties": {
          "port": PORT,
          "stop_daemon": {"type": "boolean", "default": True}}}),
+    ("net_open", t_net_open,
+     "開啟 DUT 網路介面的存取：由本機 Windows 從接 DUT 的網路卡（NIC2）轉發。為每個 port 建立 "
+     "<repo>/net-<host>-<port>.sock 並試連一次，回傳第一行 [open 秒數]，接著是 NIC2 子網路、每個 socket 的試連結果"
+     "（ok/refused/unreachable/timeout）、之前的連線錯誤與 curl 用法。可重複呼叫來加開 port 或其他 DUT。"
+     "使用規則：(1) curl --unix-socket <socket> 連，URL 照常寫 DUT 的 IP（例如 https://192.168.10.1/），"
+     "HTTPS 加 -k；(2) 一個 socket 只對應一個 port，跨 port 的轉址（http 轉 https）不要用 -L，看 Location 換 socket 再送；"
+     "(3) DUT 的帳密要請使用者輸入，不寫進檔案或 repo，也不放在命令列參數（build server 是共用機器，ps 看得到），"
+     "改用 -d @- 從 stdin 讀，或權限 0600 的暫存檔（-K），用完刪除；"
+     "(4) curl: (35) 握手失敗時加 --tlsv1.0 --ciphers DEFAULT@SECLEVEL=0；"
+     "(5) curl 出現 (56) Recv failure、(52) Empty reply 或連線被關閉，表示連 DUT 失敗，再呼叫 net_open 看錯誤原因。"
+     "測試結束呼叫 net_close。",
+     {"type": "object", "required": ["host"], "properties": {
+         "host": {"type": "string", "description": "DUT 的 IPv4 位址，要在 NIC2 的子網路內"},
+         "ports": {"type": "array", "items": {"type": "integer"}, "default": [80, 443],
+                   "description": "要連的 DUT TCP port"}}}),
+    ("net_close", t_net_close,
+     "關閉 DUT 網路存取：刪除所有 net-*.sock，並請 hub 停止接受連線。回傳第一行 [closed 秒數]。",
+     {"type": "object", "properties": {}}),
 ]
 HANDLERS = {name: fn for name, fn, _, _ in TOOLS}
 
@@ -392,6 +588,7 @@ def main():
             handle(r)
     for c in conns.values():
         c.close()
+    close_listeners()
 
 
 if __name__ == "__main__":

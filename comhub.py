@@ -7,14 +7,18 @@ usage: comhub.py [--listen unix:PATH|tcp:PORT] [--ssh USER@HOST:REMOTE_SOCK ...]
   SSH 模式：使用者在本機 Windows 雙擊 start_comtool.bat 執行本程式。個人設定讀同目錄的 comhub.ini
     （[ssh] user/host/repo、[hub] tftp_root；命令列參數優先）。每個 --ssh 由一個 Tunnel 執行緒
     執行 `ssh -R REMOTE_SOCK:127.0.0.1:7000`，維持 tunnel、斷線重建、清除 build server 上殘留的 socket。
-  WSL 模式：由 comtool_mcp.py 在需要時自動於背景啟動，不需要 comhub.ini；有的話只讀 tftp_root，忽略 [ssh]。
+  WSL 模式：由 comtool_mcp.py 在需要時自動於背景啟動，不需要 comhub.ini；有的話只讀 tftp_root 與 [net] nic，忽略 [ssh]。
+  DUT 網路存取：comhub.ini 的 [net] nic 是接 DUT 的網路卡（NIC2）。目前只有 Windows 上的 hub（SSH 模式）支援；
+    測試時可用 --net-addr IP/PREFIX 代替查詢 NIC2。
 
 協定（JSON 一行一個訊息）：連線後 hub 先送問候訊息，client 送一個請求：
   info / list / open / close / log：回一個 JSON 後關閉
   attach：回 ok 後，連線變成與 comd 對接的原始資料流
   put：回 same（已有相同檔案）或 ready；ready 後 client 送 size 個位元組，hub 驗證 md5 後回結果
+  net_open / net_close：開啟（查 NIC2、檢查 host）／關閉 DUT 網路存取，回一個 JSON 後關閉
+  connect：host（NIC2 子網路內的 IPv4）、port；回 ok 後，連線變成與 DUT 對接的原始資料流（支援半關閉）
 """
-import argparse, atexit, configparser, hashlib, json, os, re, shutil, signal, socket, stat, subprocess, sys
+import argparse, atexit, configparser, hashlib, ipaddress, json, os, re, shutil, signal, socket, stat, subprocess, sys
 import threading, time
 
 from hubclient import (CHUNK, HUB_TCP_PORT, DEFAULT_SOCK, JsonSock, file_md5, fmt_addr, norm_port,
@@ -25,7 +29,7 @@ LOGDIR = os.path.join(HERE, "log")
 COMD = os.path.join(HERE, "comd.py")
 BRIDGE = os.path.join(HERE, "bridge.ps1")
 INI = os.path.join(HERE, "comhub.ini")
-VERSION = 1
+VERSION = 2   # 2：新增 net_open／net_close／connect
 HUB_ID = os.urandom(6).hex()   # 這次執行的識別碼；tunnel 的清理程式用它分辨入口是不是連到自己
 IS_WIN = sys.platform == "win32"
 NAME_RE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}")
@@ -648,22 +652,128 @@ def parse_ssh_spec(spec):
     return host, sock
 
 
+# ---------------------------------------------------------------- DUT 網路存取（NIC2）
+NET_CONNECT_TIMEOUT = 5
+
+
+class NetFail(Exception):
+    def __init__(self, reason, msg):
+        super().__init__(msg)
+        self.reason = reason
+
+
+def query_nic(nic):
+    """查 Windows 上名稱為 nic 的介面的所有 IPv4，回傳 [IPv4Interface]。
+
+    介面名稱不放進命令列（避免中文名稱在 cp950 傳遞時變成亂碼）：一次列出所有介面，由 Python 比對。"""
+    if not IS_WIN:
+        raise NetFail("not_supported", "WSL 模式的 DUT 網路存取尚未實作（目前只支援 SSH 模式，hub 要在本機 Windows 執行）")
+    if not nic:
+        raise NetFail("no_nic", f"{INI} 沒有設定 [net] nic（接 DUT 的網路卡名稱），設定後重新啟動 start_comtool.bat")
+    ps = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+          "Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |"
+          # 用 [Console]::Out 直接寫，避免 PowerShell 依視窗寬度折行
+          " ForEach-Object { [Console]::Out.WriteLine($_.InterfaceAlias + '|' + $_.IPAddress + '/' + $_.PrefixLength) }")
+    try:
+        out = subprocess.run(["powershell.exe", "-NoProfile", "-Command", ps], capture_output=True,
+                             timeout=30, **no_window()).stdout.decode("utf-8", "replace")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise NetFail("no_nic", f"查詢網路介面失敗: {e}")
+    found, others = [], {}
+    for row in out.splitlines():
+        alias, sep, cidr = row.strip().rpartition("|")
+        if not sep:
+            continue
+        try:
+            iface = ipaddress.ip_interface(cidr)
+        except ValueError:
+            continue
+        if alias == nic:
+            found.append(iface)
+        elif not iface.ip.is_loopback:
+            others.setdefault(alias, []).append(str(iface))
+    if not found:
+        cand = "；".join(f"{a}: {', '.join(v)}" for a, v in others.items()) or "（沒有）"
+        raise NetFail("no_nic", f"找不到名稱為「{nic}」而且有 IPv4 的網路介面。有 IPv4 的介面：{cand}。"
+                                f"請修正 {INI} 的 [net] nic 後重新啟動 start_comtool.bat")
+    return found
+
+
+def pick_source(addrs, host):
+    """檢查 host 是否在 NIC2 的子網路內，回傳要 bind 的 NIC2 位址（字串）；不允許時丟出 NetFail。"""
+    try:
+        ip = ipaddress.IPv4Address(str(host))
+    except ValueError:
+        raise NetFail("not_allowed", f"目標要是 IPv4 位址: {host}")
+    best = None
+    for a in addrs:
+        if ip in a.network and (best is None or a.network.prefixlen > best.network.prefixlen):
+            best = a
+    nets = "、".join(str(a) for a in addrs)
+    if best is None:
+        raise NetFail("not_allowed", f"{ip} 不在 NIC2 的子網路內（NIC2：{nets}）")
+    net = best.network
+    if net.prefixlen < 31 and ip in (net.network_address, net.broadcast_address):
+        raise NetFail("not_allowed", f"{ip} 是 {net} 的網路位址或廣播位址")
+    if any(ip == a.ip for a in addrs):
+        raise NetFail("not_allowed", f"{ip} 是 NIC2 自己的位址")
+    return str(best.ip)
+
+
+def relay(a, b, half_close):
+    """在 a、b 兩條 socket 之間雙向轉送，直到兩個方向都結束，最後關閉 b（a 由呼叫端關閉）。
+
+    half_close=True：一個方向讀到 EOF，只對另一端 shutdown(SHUT_WR)，另一個方向繼續（DUT 連線用）。
+    half_close=False：任一方向結束就把兩端都 SHUT_RDWR（attach 用，避免 client 沒關時執行緒一直卡住）。"""
+    def pump(src, dst):
+        clean_eof = False
+        try:
+            while True:
+                d = src.recv(65536)
+                if not d:
+                    clean_eof = True
+                    break
+                dst.sendall(d)
+        except OSError:
+            pass
+        if half_close and clean_eof:
+            try:
+                dst.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+        else:
+            for x in (src, dst):
+                try:
+                    x.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+    t = threading.Thread(target=pump, args=(b, a), daemon=True)
+    t.start()
+    pump(a, b)
+    t.join(None if half_close else 5)
+    b.close()
+
+
 INI_TEMPLATE = """[ssh]
 user = <build server 的帳號>
 host = <build server 的 IP 或主機名稱>
 repo = <build server 上的 repo 路徑，例如 /home/<帳號>/tools/comtool>
 
 [hub]
-tftp_root =        ; TFTP 根目錄，留空表示自動讀 tftpd64.ini"""
+tftp_root =        ; TFTP 根目錄，留空表示自動讀 tftpd64.ini
+
+[net]
+nic =              ; 接 DUT 的網路卡（NIC2）名稱，建議用純英文；只有存取 DUT 網路介面時需要"""
 
 
 def load_ini(with_ssh=True):
-    """讀 comhub.ini，回傳 (ssh spec 清單, tftp_root, 是否略過了 [ssh])；沒有檔案回傳 ([], None, False)。
+    """讀 comhub.ini，回傳 (ssh spec 清單, tftp_root, 是否略過了 [ssh], nic)；沒有檔案回傳 ([], None, False, None)。
 
     with_ssh=False（非 Windows 的 hub）時不解析也不驗證 [ssh]：它是 SSH 模式給本機 Windows 的 hub 用的，
     WSL 模式的 hub 監聽 unix socket，套用它會讓 hub 無法啟動。"""
     if not os.path.exists(INI):
-        return [], None, False
+        return [], None, False, None
     cp = configparser.ConfigParser(inline_comment_prefixes=(";", "#"), interpolation=None)
     try:
         with open(INI, encoding="utf-8-sig") as f:
@@ -680,13 +790,18 @@ def load_ini(with_ssh=True):
                 sys.exit(f"{INI} 的 [ssh] 要填 host 與 repo（repo 是 build server 上的絕對路徑）")
             specs.append(f"{user + '@' if user else ''}{host}:{repo.rstrip('/')}/comtool.sock")
     tftp = cp.get("hub", "tftp_root", fallback="").strip() or None
-    return specs, tftp, skipped
+    nic = cp.get("net", "nic", fallback="").strip() or None
+    return specs, tftp, skipped, nic
 
 
 class Hub:
-    def __init__(self, listen, tftp_root, tftp_src, max_size):
+    def __init__(self, listen, tftp_root, tftp_src, max_size, nic=None, net_addrs=None):
         self.listen, self.tftp_root, self.tftp_src, self.max_size = listen, tftp_root, tftp_src, max_size
         self.put_lock = threading.Lock()
+        self.nic = nic
+        self.net_addrs = net_addrs   # --net-addr（測試用）：不查 NIC2，直接用這些位址
+        self.net = None              # net_open 後：{"nic", "addrs": [IPv4Interface]}
+        self.net_lock = threading.Lock()
 
     def greeting(self):
         return {"hub": "comtool", "version": VERSION, "id": HUB_ID, "platform": PLATFORM,
@@ -719,6 +834,12 @@ class Hub:
                 self.attach(js, com)
             elif cmd == "put":
                 self.put(js, req)
+            elif cmd == "net_open":
+                js.send(self.net_open(req.get("host")))
+            elif cmd == "net_close":
+                js.send(self.net_close())
+            elif cmd == "connect":
+                self.connect(js, req)
             else:
                 js.send({"ok": False, "error": f"未知的指令: {cmd}"})
         except (EOFError, ConnectionError, socket.timeout):
@@ -745,31 +866,65 @@ class Hub:
         up.settimeout(None)
         js.sock.settimeout(None)
         js.send({"ok": True, "tcp": info[1], "baud": info[2]})
-        down = js.sock
         early = js.take_buf()
         if early:
             up.sendall(early)
+        relay(js.sock, up, half_close=False)
 
-        def pump(src, dst):
+    # ------------------------------------------------------------ DUT 網路存取
+    def net_open(self, host):
+        try:
+            if self.net_addrs:
+                nic, addrs = "--net-addr", list(self.net_addrs)
+            else:
+                nic, addrs = self.nic, query_nic(self.nic)
+            with self.net_lock:
+                self.net = {"nic": nic, "addrs": addrs}
+            resp = {"ok": True, "nic": nic, "addrs": [str(a) for a in addrs]}
+            if host:
+                resp["src"] = pick_source(addrs, host)
+        except NetFail as e:
+            log(f"net_open 失敗（host {host}）：{e}")
+            return {"ok": False, "reason": e.reason, "error": str(e)}
+        log(f"net_open：NIC2 {nic} {'、'.join(resp['addrs'])}" + (f"，目標 {host}" if host else ""))
+        return resp
+
+    def net_close(self):
+        with self.net_lock:
+            was, self.net = self.net, None
+        log("net_close" + ("" if was else "（原本就沒有開啟）"))
+        return {"ok": True, "message": "已關閉 DUT 網路存取" if was else "DUT 網路存取原本就沒有開啟"}
+
+    def connect(self, js, req):
+        host, port = req.get("host"), req.get("port")
+        try:
+            with self.net_lock:
+                net = self.net
+            if not net:
+                raise NetFail("not_open", "DUT 網路存取沒有開啟，請先 net_open")
+            if not isinstance(port, int) or not 0 < port < 65536:
+                raise NetFail("not_allowed", f"port 錯誤: {port}")
+            src = pick_source(net["addrs"], host)
             try:
-                while True:
-                    d = src.recv(65536)
-                    if not d:
-                        break
-                    dst.sendall(d)
-            except OSError:
-                pass
-            for s in (src, dst):
-                try:
-                    s.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
-
-        t = threading.Thread(target=pump, args=(up, down), daemon=True)
-        t.start()
-        pump(down, up)
-        t.join(5)
-        up.close()
+                dut = socket.create_connection((host, port), NET_CONNECT_TIMEOUT, source_address=(src, 0))
+            except ConnectionRefusedError as e:
+                raise NetFail("refused", f"{host}:{port} 拒絕連線: {e}")
+            except socket.timeout:
+                raise NetFail("timeout", f"連 {host}:{port} 逾時（{NET_CONNECT_TIMEOUT} 秒）")
+            except OSError as e:
+                raise NetFail("unreachable", f"無法連到 {host}:{port}: {e}")
+        except NetFail as e:
+            log(f"connect {host}:{port} 失敗：{e.reason}，{e}")
+            js.send({"ok": False, "reason": e.reason, "error": str(e)})
+            return
+        log(f"connect {host}:{port}（來源 {src}）")
+        dut.settimeout(None)
+        js.sock.settimeout(None)
+        js.send({"ok": True, "src": src})
+        early = js.take_buf()
+        if early:
+            dut.sendall(early)
+        relay(js.sock, dut, half_close=True)
 
     def put(self, js, req):
         name = str(req.get("name", ""))
@@ -898,8 +1053,14 @@ def main():
     ap.add_argument("--tftp-root", help="TFTP 根目錄（預設依序：comhub.ini 的 tftp_root、環境變數 COMTOOL_TFTP_ROOT、"
                                         "tftpd64.ini 的 BaseDirectory）")
     ap.add_argument("--max-size", type=int, default=256, help="傳檔大小上限（MB），預設 256")
+    ap.add_argument("--net-addr", action="append", default=[], metavar="IP/PREFIX",
+                    help="測試用：DUT 網路存取不查 NIC2，直接使用這些位址（可重複指定，例如 127.0.0.1/8）")
     a = ap.parse_args()
-    ini_specs, ini_tftp, ini_ssh_skipped = load_ini(with_ssh=IS_WIN)
+    ini_specs, ini_tftp, ini_ssh_skipped, ini_nic = load_ini(with_ssh=IS_WIN)
+    try:
+        net_addrs = [ipaddress.IPv4Interface(x) for x in a.net_addr]
+    except ValueError as e:
+        sys.exit(f"--net-addr 格式錯誤: {e}")
     specs = a.ssh or ini_specs
     if IS_WIN and not specs and not a.listen:
         sys.exit(f"找不到 {INI}，不知道要連哪台 build server。\n\n"
@@ -932,7 +1093,7 @@ def main():
     os.makedirs(LOGDIR, exist_ok=True)
     _log_file = open(os.path.join(LOGDIR, "comhub.log"), "a", encoding="utf-8")
     ls = make_listener(addr)
-    hub = Hub(addr, root, src, a.max_size << 20)
+    hub = Hub(addr, root, src, a.max_size << 20, nic=ini_nic, net_addrs=net_addrs)
 
     def stop(*_):
         sys.exit(0)
@@ -946,6 +1107,10 @@ def main():
         log(f"略過 {INI} 的 [ssh]：SSH 模式的設定只在本機 Windows 的 hub 使用")
     if root and not os.path.isdir(root):
         log(f"警告：TFTP 根目錄不存在: {root}")
+    if net_addrs:
+        log(f"DUT 網路存取使用 --net-addr：{'、'.join(str(x) for x in net_addrs)}（測試用，不查 NIC2）")
+    elif IS_WIN:
+        log(f"DUT 網路存取的 NIC2：{ini_nic or '未設定（comhub.ini 的 [net] nic）'}")
     atexit.register(stop_tunnels)
     for host, sock in tunnels:
         t = Tunnel(host, sock, addr[1])

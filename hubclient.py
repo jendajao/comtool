@@ -19,6 +19,17 @@ class HubError(RuntimeError):
     pass
 
 
+class NetError(HubError):
+    """DUT 網路存取的錯誤；reason 為 not_open／not_allowed／refused／unreachable／timeout／no_nic／not_supported 等。"""
+
+    def __init__(self, reason, msg):
+        super().__init__(msg)
+        self.reason = reason
+
+
+NET_HUB_VERSION = 2   # hub 協定 2 起支援 net_open／net_close／connect
+
+
 # ---------------------------------------------------------------- 協定（hub 與 client 共用）
 def norm_port(port):
     """'3'、'com3'、'COM3' → ('COM3', 3)"""
@@ -309,6 +320,55 @@ def attach(com):
         raise HubError(resp.get("error", f"hub 回應錯誤: {resp}"))
     js.sock.settimeout(None)
     return js.sock, js.take_buf(), greet
+
+
+def require_version(greet, need):
+    v = greet.get("version", 1)
+    if not isinstance(v, int) or v < need:
+        where = "本機 Windows" if greet.get("platform") == "windows" else greet.get("platform", "?")
+        raise HubError(f"{where} 的 comhub.py 是舊版（協定 {v}，需要 {need} 以上），不支援 DUT 網路存取。"
+                       "SSH 模式請重新把 repo 複製到 Windows（INSTALL.md W1），再關閉並重新雙擊 start_comtool.bat；"
+                       "WSL 模式請結束 comhub.py 的 process，下次會自動啟動新版。")
+
+
+def _net_resp(resp):
+    if not resp.get("ok"):
+        raise NetError(resp.get("reason", "error"), resp.get("error", f"hub 回應錯誤: {resp}"))
+    return resp
+
+
+def net_request(obj, timeout=60.0):
+    """送出 net_open／net_close，回傳 (回應, greeting)。不 ok 時丟出 NetError。"""
+    js, greet = connect()
+    try:
+        require_version(greet, NET_HUB_VERSION)
+        js.sock.settimeout(timeout)
+        js.send(obj)
+        resp = js.recv()
+    except (OSError, EOFError, ValueError) as e:
+        raise HubError(f"與 hub 通訊失敗: {e}") from None
+    finally:
+        js.close()
+    return _net_resp(resp), greet
+
+
+def connect_net(host, port, timeout=15.0):
+    """請 hub 從 NIC2 連 DUT 的 host:port。回傳 (socket, 已讀過頭的位元組)；失敗時丟出 NetError。"""
+    js, greet = connect()
+    try:
+        require_version(greet, NET_HUB_VERSION)
+        js.sock.settimeout(timeout)
+        js.send({"cmd": "connect", "host": host, "port": port})
+        resp = js.recv()
+        _net_resp(resp)
+    except (OSError, EOFError, ValueError) as e:
+        js.close()
+        raise HubError(f"與 hub 通訊失敗: {e}") from None
+    except HubError:
+        js.close()
+        raise
+    js.sock.settimeout(None)
+    return js.sock, js.take_buf()
 
 
 def put_file(path, name=None):
