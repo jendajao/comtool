@@ -194,7 +194,7 @@ nic = test                         ; NIC2 的介面名稱（接 DUT 的網路卡
 - `start_comtool.bat` 只做三件事：找 Python（先試 `py -3`，再試 `python`）、執行 `comhub.py`、hub 結束後 `pause`，讓錯誤訊息留在畫面上。`comhub.py` 會讀同一個目錄的 `comhub.ini`，命令列參數（`--ssh`、`--tftp-root`）優先；找不到 `comhub.ini` 時會顯示要填哪些欄位後結束。
 - 帳號與 IP 都在 `comhub.ini` 裡，不需要 ssh config。
 - WSL 模式的 hub 會忽略 `comhub.ini` 的 `[ssh]`，只讀 `tftp_root` 與 `[net] nic`；repo 裡留著 SSH 模式的 `comhub.ini` 也不影響 WSL 模式。
-- `[net] nic` 只有要存取 DUT 網路介面（`net_open`）時才需要填。Claude 在 build server 上查不到 Windows 的介面名稱，所以要你自己填 Windows 那份 `comhub.ini`（或告訴 Claude，讓它在 build server 那份填好再複製）。在本機 Windows 的 PowerShell 執行下面的指令，**位址在 DUT 子網路、Gateway 是空的**那一張就是 NIC2：
+- `[net] nic` 只有要存取 DUT 網路介面（`net_open`）時才需要填。hub 每次 `net_open` 都會重讀，改好後不用重新啟動 hub（也不用重新雙擊 `start_comtool.bat`）。SSH 模式下 Claude 在 build server 上查不到 Windows 的介面名稱，所以要你自己填 Windows 那份 `comhub.ini`（或告訴 Claude，讓它在 build server 那份填好再複製）；WSL 模式由 Claude 用 `powershell.exe` 執行同一條指令列出介面，經你確認後寫進 repo 的 `comhub.ini`。在本機 Windows 的 PowerShell 執行下面的指令，**位址在 DUT 子網路、Gateway 是空的**那一張就是 NIC2：
   ```powershell
   Get-NetIPConfiguration | ForEach-Object { [pscustomobject]@{ Name = $_.InterfaceAlias; IPv4 = ($_.IPv4Address.IPAddress -join ', '); Prefix = ($_.IPv4Address.PrefixLength -join ', '); Gateway = ($_.IPv4DefaultGateway.NextHop -join ', '); Status = $_.NetAdapter.Status } } | Format-Table -AutoSize
   ```
@@ -381,7 +381,7 @@ Claude 碰不到它執行環境以外的地方，也不能重開自己的 sessio
 | 第一次 | 安裝 Windows 版 Python 3.8 以上 |
 | 第一次、每次更新 | 把 repo 複製到 Windows（`scp -r`，指令見 INSTALL.md）；Claude 產生的個人設定 `comhub.ini` 會一起帶過去 |
 | 只有 tftpd64.ini 讀不到時 | 在 Windows 那份 `comhub.ini` 填 `tftp_root` |
-| 第一次（要存取 DUT 網路介面時） | 在 Windows 那份 `comhub.ini` 填 `[net] nic`（NIC2 的介面名稱，查法見「A. 一次性設定」），然後重新雙擊 `start_comtool.bat` |
+| 第一次（要存取 DUT 網路介面時） | 在 Windows 那份 `comhub.ini` 填 `[net] nic`（NIC2 的介面名稱，查法見「A. 一次性設定」）；hub 在 `net_open` 時重讀，不用重新啟動 |
 | 第一次 | 設定用金鑰登入 build server：先手動 `ssh 帳號@IP` 登入一次接受 host key；金鑰有 passphrase 的話要啟用 ssh-agent 並 `ssh-add` |
 | 第一次（從舊版升級時） | 拿掉 `~\.ssh\config` 裡舊的 `RemoteForward .../comtool.sock` |
 | **每次要用 comtool 之前** | **雙擊 `start_comtool.bat`，並讓視窗保持開啟** |
@@ -424,8 +424,6 @@ WSL 上的 hub 收到 Windows 路徑（例如 `D:\tftp`）時，會自動轉成 
 
 ## 存取 DUT 網路介面（net_open）
 
-> **目前只實作 SSH 模式**；WSL 模式（netbridge.ps1）尚未實作，WSL 上的 `net_open` 會回報尚未支援。
-
 remote host 連不到 DUT（SSH 模式隔著公司內網，WSL 模式隔著 NAT，DUT 又沒有 gateway），所以由 local host 從 NIC2 代為連線，再把資料轉回 remote host。只處理由 remote host 發起、連到 DUT 的 TCP 連線，主要用途是 Claude 用 curl 操作 DUT 的 web 介面。
 
 ### 使用方式
@@ -463,9 +461,9 @@ net_close()                               # 刪除所有 net-*.sock，hub 停止
 
 **WSL 模式**：WSL 上的 hub 連不到 DUT，所以 `net_open` 時 hub 會在 WSL 的 `127.0.0.1` 開一個 port N 監聽，啟動長駐的 Windows 腳本 `netbridge.ps1`：
 
-1. netbridge 啟動時先連一次 `127.0.0.1:N`（經 localhostForwarding 到 WSL 的 hub），確認反向連線可用後才回報 READY（最多重試 5 秒；hub 最多等 15 秒）。
-2. 有連線時，hub 檢查子網路，經 netbridge 的 stdin 送出 `OPEN <編號> <NIC2 位址> <DUT IP> <port>`。
-3. netbridge 用指定的 NIC2 位址 bind 後連 DUT，連上就連回 `127.0.0.1:N`、送出編號；hub 依編號對上等待中的請求，之後原樣轉送（每條連線一條獨立的 TCP，不需要多工）。連不上時 netbridge 在 stdout 回報 `FAIL <編號> <原因>`。hub 等 netbridge 連回或回報最多 10 秒。
+1. netbridge 啟動時先連一次 `127.0.0.1:N`（經 localhostForwarding 到 WSL 的 hub）、送出 `PROBE`，收到 hub 回的 `OK` 才在 stdout 回報 `READY`（最多重試 5 秒；hub 最多等 15 秒）。
+2. 有連線時，hub 檢查子網路，經 netbridge 的 stdin 送出 `OPEN <編號> <NIC2 位址> <DUT IP> <port>`；編號每條連線隨機產生。
+3. netbridge 用指定的 NIC2 位址 bind 後連 DUT（逾時 5 秒），連上就連回 `127.0.0.1:N`、送出編號；hub 依編號對上等待中的請求，之後原樣轉送（每條連線一條獨立的 TCP，不需要多工）。連不上 DUT 時 netbridge 在 stdout 回報 `FAIL <編號> <原因>`；連上 DUT 卻連不回 hub 時回報 `FAIL <編號> hub`。hub 等 netbridge 連回或回報最多 10 秒。netbridge 意外結束時，下一條連線會自動重新啟動它。
 4. `net_close` 時 hub 關閉 netbridge 的 stdin，netbridge 隨即結束（還在轉送的連線一起斷掉）。hub 結束或當掉時 stdin 也會被關閉，netbridge 不會殘留；`net_open`／`net_close` 也會清除這個 repo 殘留的 netbridge。
 
 ### 可以連的目標：NIC2 的子網路
@@ -479,6 +477,19 @@ net_close()                               # 刪除所有 net-*.sock，hub 停止
 ### HTTPS 與登入
 
 - DUT 都支援 TLS 1.2，curl 用預設值即可，DUT 多半是自簽憑證，要加 `-k`。遇到 `curl: (35)` 握手失敗（DUT 只支援 TLS 1.0／1.1）時，加 `--tlsv1.0 --ciphers DEFAULT@SECLEVEL=0` 再試。只支援 3DES 或 RC4 的 DUT 連不上：Ubuntu 20.04 的 OpenSSL 沒有這兩種 cipher。
+- `curl: (35) ... unsafe legacy renegotiation disabled`：OpenSSL 3（例如 Ubuntu 22.04 以後的 WSL）預設拒絕不支援安全重新協商（RFC 5746）的舊 TLS 實作，`--tlsv1.0` 也解不了。改用一個只給這次 curl 用的 OpenSSL 設定檔（以環境變數 `OPENSSL_CONF` 指定，不改系統設定）：
+  ```
+  openssl_conf = openssl_init
+  [openssl_init]
+  ssl_conf = ssl_sect
+  [ssl_sect]
+  system_default = system_default_sect
+  [system_default_sect]
+  Options = UnsafeLegacyRenegotiation
+  ```
+  ```bash
+  OPENSSL_CONF=<上面的檔案> curl -sS -k --unix-socket <repo>/net-<IP>-443.sock https://<IP>/
+  ```
 - DUT 的帳號密碼不進 repo，也不寫進任何文件；需要登入時，由 Claude 請你輸入。
 - build server 是共用機器，Claude **不會**把密碼放在 curl 的命令列參數（例如 `-u user:pass`、`-d 'password=...'`），其他使用者用 `ps` 看得到；改從 stdin（`-d @-`）或權限 0600 的暫存檔（`-K <檔案>`）讀，用完刪除。跟 `com_send` 一樣，你輸入的密碼會留在 Claude Code 的對話紀錄裡。
 - 各種 DUT 的登入方式不同（form、cookie、token，有的在網頁的 JavaScript 裡先處理密碼），由 Claude 在使用時讀網頁分析。
@@ -494,6 +505,8 @@ net_close()                               # 刪除所有 net-*.sock，hub 停止
 | DUT 拒絕連線 | `refused` | `net_open` 試連時回報；之後發生就記錄 |
 | DUT 無法到達 | `unreachable` | 同上 |
 | 連 DUT 逾時（5 秒）；WSL 模式 netbridge 10 秒內沒有連回或回報 | `timeout` | 同上 |
+| WSL 模式 netbridge 啟動失敗（15 秒內沒有 READY、反向連線不通） | `bridge` | `net_open` 直接失敗；連線時發生就記錄 |
+| WSL 模式 netbridge 連上 DUT，但連不回 hub | `hub` | `net_open` 試連時回報；之後發生就記錄 |
 | hub 連不上（tunnel 中斷、hub 沒執行） | （hubclient 的錯誤訊息） | 同上 |
 
 ### 限制
@@ -504,6 +517,8 @@ net_close()                               # 刪除所有 net-*.sock，hub 停止
 - **不會執行網頁上的 JavaScript**：curl 只拿得到網頁原始碼，大量使用 JavaScript 的 web UI 由 Claude 讀網頁，找出背後的 CGI／API 直接呼叫。
 - **不轉送 L2／L3 封包**：要測 switch 本身的轉發行為，需要另外的設計。
 - **沒有自動關閉**：忘了 `net_close` 時，網路存取會一直開著，直到 hub 結束。
+- **WSL 模式的 netbridge.ps1 可能被防毒的 AMSI 擋下**：AMSI（Antimalware Scan Interface）是 Windows 讓防毒在 PowerShell 執行前檢查程式碼內容的機制。netbridge 用 PowerShell 開 TCP 連線並轉送資料，結構類似遠端控制程式，防毒的特徵碼更新後可能被擋或跳出警告。被擋時請 IT 為 `netbridge.ps1` 加例外（防毒由公司集中管理時，本機通常改不了；路徑在 `\\wsl.localhost\...` 底下，建議用 SHA256 設例外）。
+- **WSL 模式不支援半關閉**：client 先關閉送出方向、再等 DUT 回覆的用法（例如 `nc -N`）收不到回覆，推測是 localhostForwarding 不轉送半關閉。curl 存取 http／https 不會這樣用，不受影響；SSH 模式支援半關閉。
 
 ## MCP server（給 Claude Code 使用）
 
@@ -558,7 +573,7 @@ claude mcp add -s user comtool -- "$(command -v python3)" <repo 路徑>/comtool_
 - 使用 `raw=true` 可以送控制字元，例如 `\x03`（Ctrl+C）、`\x11`（Ctrl+Q），或分頁時要按的 `g`、空白鍵。
 - 去掉 ANSI 碼的規則：游標定位碼換成換行，其他 CSI 序列刪除，`\r` 也刪除。這樣全螢幕的登入畫面也能讀成一行一行的文字。
 - `net_open` 回傳的第一行也是 `[狀態 秒數]`（`open`，或 NIC2／子網路檢查失敗時是錯誤），接著是 NIC2 的子網路、每個 socket 的路徑與試連結果（`ok`／`refused`／`unreachable`／`timeout`），以及 curl 的用法。
-- 用 `net-*.sock` 時：跨 port 的轉址（http 轉 https）要自己換 socket，不能靠 `curl -L`；DUT 的密碼不放在 curl 的命令列參數；`curl: (35)` 時加 `--tlsv1.0 --ciphers DEFAULT@SECLEVEL=0`。這些也會寫在工具說明裡，讓 Claude 照做。
+- 用 `net-*.sock` 時：跨 port 的轉址（http 轉 https）要自己換 socket，不能靠 `curl -L`；DUT 的密碼不放在 curl 的命令列參數；`curl: (35)` 時加 `--tlsv1.0 --ciphers DEFAULT@SECLEVEL=0`，訊息是 `unsafe legacy renegotiation disabled` 時改用 `OPENSSL_CONF`（見「HTTPS 與登入」）。這些也會寫在工具說明裡，讓 Claude 照做。
 
 ### 生命週期
 
@@ -720,10 +735,10 @@ Get-Content -Wait $env:LOCALAPPDATA\comtool\log\COM3.log         # SSH 模式：
 | VSCode「輸出 → Remote - SSH」出現 `remote port forwarding failed` | ssh config 還留著舊的 `RemoteForward <repo>/comtool.sock ...`。現在 tunnel 由 hub 建立，請把它拿掉。 |
 | `com_put_file` 回傳「TFTP 根目錄未設定」 | hub 找不到 tftpd64.ini，SSH 模式請在 `comhub.ini` 填 `tftp_root`；WSL 模式請設定環境變數 `COMTOOL_TFTP_ROOT`（或 `comhub.py --tftp-root <路徑>`），然後重新啟動 hub。 |
 | `com_put_file` 回傳「被其他程式使用中」 | tftpd64 正在傳送同名的檔案給設備。等傳完再重傳，或改用其他檔名。 |
-| `net_open` 回傳「找不到介面」 | `comhub.ini` 的 `[net] nic` 沒有填，或名稱跟 Windows 的介面名稱不符。錯誤訊息會列出有 IPv4 的介面；改好後 SSH 模式要重新雙擊 `start_comtool.bat`。名稱是中文的話，建議改成純英文（見「A. 一次性設定」）。 |
+| `net_open` 回傳「找不到介面」 | `comhub.ini` 的 `[net] nic` 沒有填，或名稱跟 Windows 的介面名稱不符。錯誤訊息會列出有 IPv4 的介面；改好後再 `net_open` 一次即可，不用重新啟動 hub。名稱是中文的話，建議改成純英文（見「A. 一次性設定」）。 |
 | `net_open` 回傳 `not_allowed` | 目標不在 NIC2 任一個 IPv4 位址的子網路內，或是網路位址、廣播位址、NIC2 自己。確認 DUT 的 IP 與 NIC2 的設定；改過 NIC2 的 IP 後要 `net_close` 再 `net_open`。 |
 | curl 出現 `(56) Recv failure`、`(52) Empty reply from server`、SSL 錯誤，或連線馬上被關閉 | 連 DUT 失敗了，curl 看不到原因。再呼叫一次 `net_open` 看試連結果與之前的錯誤，或看 `log/comhub.log`。常見原因是 DUT 沒開這個 port（`refused`）、DUT 沒接好或 IP 不對（`unreachable`／`timeout`）。 |
-| curl 出現 `(35)`，握手失敗 | DUT 只支援 TLS 1.0／1.1，加 `--tlsv1.0 --ciphers DEFAULT@SECLEVEL=0` 再試。 |
+| curl 出現 `(35)`，握手失敗 | DUT 只支援 TLS 1.0／1.1，加 `--tlsv1.0 --ciphers DEFAULT@SECLEVEL=0` 再試；訊息是 `unsafe legacy renegotiation disabled` 時，用 `OPENSSL_CONF` 指定開啟 `UnsafeLegacyRenegotiation` 的設定檔（見「HTTPS 與登入」）。 |
 | `curl -L` 轉址後失敗 | 轉址到不同的 port（例如 http 轉 https），但 curl 仍連同一個 socket。看回應的 `Location`，改用對應 port 的 socket 再送。 |
 | curl 出現 `(7) Couldn't connect`，或找不到 `net-*.sock` | 還沒 `net_open`，或 socket 已經被 `net_close`／MCP 結束刪除了，重新 `net_open`。 |
 | WSL 模式 `net_open` 回報 netbridge 啟動失敗、連不回 hub | localhostForwarding 失效（例如 Windows 睡眠喚醒後）。先 `net_close` 再 `net_open`；還是不行就在 Windows 執行 `wsl --shutdown` 重新啟動 WSL（會中斷 WSL 裡的 Claude）。netbridge 的訊息在 `log/netbridge.out`。 |

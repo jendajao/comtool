@@ -155,6 +155,23 @@ grep -i localhostForwarding "$(wslpath "$WINHOME")/.wslconfig" 2>/dev/null
 export COMTOOL_TFTP_ROOT='D:\tftp'
 ```
 
+### 6-1. 設定 NIC2（WSL 模式，選用）
+
+要存取 DUT 網路介面（`net_open`）時，hub 要知道接 DUT 的網路卡（NIC2）名稱。用 `powershell.exe` 列出 Windows 的網路介面：
+
+```bash
+powershell.exe -NoProfile -Command 'Get-NetIPConfiguration | ForEach-Object { [Console]::Out.WriteLine($_.InterfaceAlias + " | " + ($_.IPv4Address.IPAddress -join ",") + " | gw=" + ($_.IPv4DefaultGateway.NextHop -join ",") + " | " + $_.NetAdapter.Status) }'
+```
+
+**👤 使用者手動**：請使用者指出接 DUT 的那一張（位址在 DUT 子網路、沒有 gateway），再寫進 repo 的 `comhub.ini`（檔案不存在就只寫 `[net]` 段；已經有 SSH 模式的內容就加在後面）：
+
+```ini
+[net]
+nic = <NIC2 的介面名稱>
+```
+
+hub 每次 `net_open` 都會重讀，不用重新啟動。名稱是中文的話，建議使用者改成純英文（理由見步驟 7）。
+
 ### 7. 產生 `comhub.ini`（SSH 模式，Claude 代勞）
 
 `comhub.ini` 是 SSH 模式的個人設定（build server 的帳號、IP、repo 路徑、TFTP 根目錄、NIC2 的網路卡名稱），由本機 Windows 的 hub 讀取。它列在 `.gitignore`，不會進 repo；在 build server 的 repo 目錄產生後，使用者在 W1 用 `scp -r` 複製 repo 時會一起帶到 Windows。
@@ -258,7 +275,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
 
 - **重開 Claude Code 的 session**，在對話框輸入 `/mcp`，確認 `comtool` 是 connected。VS Code 內建的「MCP SERVERS」清單是 VS Code／Copilot 自己的設定，看不到 comtool。
 - 在 Claude Code 中呼叫 `com_list`，第一行會顯示 hub 的位置（WSL，或本機 Windows 經由 SSH 轉送）與 TFTP 根目錄。
-- DUT 網路存取（SSH 模式，`comhub.ini` 填了 `[net] nic`）：在 Claude Code 中請 Claude 對接在 NIC2 上的 DUT 呼叫 `net_open`（例如 `host=192.168.10.1`），試連結果應為 `ok`；再用回傳的 `curl --unix-socket ...` 取得 DUT 首頁，最後 `net_close`。Windows 那份 hub 是舊版時，`net_open` 會提示重做 W1。
+- DUT 網路存取（`comhub.ini` 填了 `[net] nic`）：在 Claude Code 中請 Claude 對接在 NIC2 上的 DUT 呼叫 `net_open`（例如 `host=192.168.10.1`），試連結果應為 `ok`；再用回傳的 `curl --unix-socket ...` 取得 DUT 首頁，最後 `net_close`。SSH 模式下 Windows 那份 hub 是舊版時，`net_open` 會提示重做 W1；WSL 模式下 `net_open` 會啟動 `netbridge.ps1`，失敗時看 `log/netbridge.out`。
 - 接硬體測試：在 Claude Code 中請 Claude 用 `com_open`／`com_send` 測試（SSH 模式要先雙擊 `start_comtool.bat`）。只測 comd 本身時（輔助用途），WSL 模式執行 `"$REPO/comd.py" COM3` 看到 `READY`，另開終端機 `"$REPO/comsend" COM3 "" 2`。用法詳見 [README.md](README.md)。
 
 ## 更新或搬移 repo

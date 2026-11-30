@@ -20,7 +20,7 @@ class HubError(RuntimeError):
 
 
 class NetError(HubError):
-    """DUT 網路存取的錯誤；reason 為 not_open／not_allowed／refused／unreachable／timeout／no_nic／not_supported 等。"""
+    """DUT 網路存取的錯誤；reason 為 not_open／not_allowed／refused／unreachable／timeout／no_nic／not_supported／bridge／hub 等。"""
 
     def __init__(self, reason, msg):
         super().__init__(msg)

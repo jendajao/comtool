@@ -523,7 +523,10 @@ TOOLS = [
      "HTTPS 加 -k；(2) 一個 socket 只對應一個 port，跨 port 的轉址（http 轉 https）不要用 -L，看 Location 換 socket 再送；"
      "(3) DUT 的帳密要請使用者輸入，不寫進檔案或 repo，也不放在命令列參數（build server 是共用機器，ps 看得到），"
      "改用 -d @- 從 stdin 讀，或權限 0600 的暫存檔（-K），用完刪除；"
-     "(4) curl: (35) 握手失敗時加 --tlsv1.0 --ciphers DEFAULT@SECLEVEL=0；"
+     "(4) curl: (35) 握手失敗時加 --tlsv1.0 --ciphers DEFAULT@SECLEVEL=0；訊息是 unsafe legacy renegotiation disabled 時"
+     "（OpenSSL 3 拒絕不支援 RFC 5746 的 DUT），建立一個 OpenSSL 設定檔，內容為 openssl_conf = openssl_init / "
+     "[openssl_init] ssl_conf = ssl_sect / [ssl_sect] system_default = system_default_sect / "
+     "[system_default_sect] Options = UnsafeLegacyRenegotiation（每段一行），以 OPENSSL_CONF=<檔案> 環境變數只套用在這次 curl；"
      "(5) curl 出現 (56) Recv failure、(52) Empty reply 或連線被關閉，表示連 DUT 失敗，再呼叫 net_open 看錯誤原因。"
      "測試結束呼叫 net_close。",
      {"type": "object", "required": ["host"], "properties": {

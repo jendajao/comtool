@@ -8,8 +8,9 @@ usage: comhub.py [--listen unix:PATH|tcp:PORT] [--ssh USER@HOST:REMOTE_SOCK ...]
     （[ssh] user/host/repo、[hub] tftp_root；命令列參數優先）。每個 --ssh 由一個 Tunnel 執行緒
     執行 `ssh -R REMOTE_SOCK:127.0.0.1:7000`，維持 tunnel、斷線重建、清除 build server 上殘留的 socket。
   WSL 模式：由 comtool_mcp.py 在需要時自動於背景啟動，不需要 comhub.ini；有的話只讀 tftp_root 與 [net] nic，忽略 [ssh]。
-  DUT 網路存取：comhub.ini 的 [net] nic 是接 DUT 的網路卡（NIC2）。目前只有 Windows 上的 hub（SSH 模式）支援；
-    測試時可用 --net-addr IP/PREFIX 代替查詢 NIC2。
+  DUT 網路存取：comhub.ini 的 [net] nic 是接 DUT 的網路卡（NIC2），每次 net_open 時重讀。Windows 上的 hub（SSH 模式）
+    自己 bind NIC2 位址連 DUT；WSL 上的 hub 啟動 Windows 端的 netbridge.ps1 代為連線，再反向連回 hub（127.0.0.1:N）。
+    測試時可用 --net-addr IP/PREFIX 代替查詢 NIC2（hub 直接連；加 --net-bridge 則照樣經 netbridge）。
 
 協定（JSON 一行一個訊息）：連線後 hub 先送問候訊息，client 送一個請求：
   info / list / open / close / log：回一個 JSON 後關閉
@@ -28,6 +29,8 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 LOGDIR = os.path.join(HERE, "log")
 COMD = os.path.join(HERE, "comd.py")
 BRIDGE = os.path.join(HERE, "bridge.ps1")
+NETBRIDGE = os.path.join(HERE, "netbridge.ps1")
+NETBRIDGE_OUT = os.path.join(LOGDIR, "netbridge.out")
 INI = os.path.join(HERE, "comhub.ini")
 VERSION = 2   # 2：新增 net_open／net_close／connect
 HUB_ID = os.urandom(6).hex()   # 這次執行的識別碼；tunnel 的清理程式用它分辨入口是不是連到自己
@@ -237,20 +240,25 @@ def _cmd_has_port(cmd, com):
     return re.search(rf"(?<![A-Za-z0-9]){com}(?![0-9])", cmd, re.I) is not None
 
 
-_bridge_win_path = None
+_win_paths = {}
+
+
+def win_path(p):
+    """傳給 powershell.exe 的路徑（WSL 上是 wslpath -w 的結果，結果快取）。"""
+    if p not in _win_paths:
+        wp = p
+        if not IS_WIN:
+            try:
+                wp = subprocess.check_output(["wslpath", "-w", p], text=True).strip()
+            except (OSError, subprocess.CalledProcessError):
+                pass
+        _win_paths[p] = wp
+    return _win_paths[p]
 
 
 def bridge_win_path():
-    """comd 傳給 powershell.exe 的 bridge.ps1 路徑（WSL 上是 wslpath -w 的結果）。"""
-    global _bridge_win_path
-    if _bridge_win_path is None:
-        _bridge_win_path = BRIDGE
-        if not IS_WIN:
-            try:
-                _bridge_win_path = subprocess.check_output(["wslpath", "-w", BRIDGE], text=True).strip()
-            except (OSError, subprocess.CalledProcessError):
-                pass
-    return _bridge_win_path
+    """comd 傳給 powershell.exe 的 bridge.ps1 路徑。"""
+    return win_path(BRIDGE)
 
 
 def find_orphans(com):
@@ -653,7 +661,10 @@ def parse_ssh_spec(spec):
 
 
 # ---------------------------------------------------------------- DUT 網路存取（NIC2）
-NET_CONNECT_TIMEOUT = 5
+NET_CONNECT_TIMEOUT = 5      # 連 DUT 的逾時（netbridge.ps1 的 $ConnectTimeout 也是 5 秒）
+BRIDGE_READY_TIMEOUT = 15    # WSL：等 netbridge 回報 READY
+BRIDGE_OPEN_TIMEOUT = 10     # WSL：等 netbridge 連回或回報 FAIL
+NIC_HINT = "改好後再 net_open 一次即可（每次 net_open 都會重讀 comhub.ini，不用重新啟動 hub）"
 
 
 class NetFail(Exception):
@@ -666,10 +677,10 @@ def query_nic(nic):
     """查 Windows 上名稱為 nic 的介面的所有 IPv4，回傳 [IPv4Interface]。
 
     介面名稱不放進命令列（避免中文名稱在 cp950 傳遞時變成亂碼）：一次列出所有介面，由 Python 比對。"""
-    if not IS_WIN:
-        raise NetFail("not_supported", "WSL 模式的 DUT 網路存取尚未實作（目前只支援 SSH 模式，hub 要在本機 Windows 執行）")
+    if not IS_WIN and not shutil.which("powershell.exe"):
+        raise NetFail("not_supported", "這台機器找不到 powershell.exe，不能存取 DUT 網路介面（hub 要在 WSL 或本機 Windows 執行）")
     if not nic:
-        raise NetFail("no_nic", f"{INI} 沒有設定 [net] nic（接 DUT 的網路卡名稱），設定後重新啟動 start_comtool.bat")
+        raise NetFail("no_nic", f"{INI} 沒有設定 [net] nic（接 DUT 的網路卡名稱，查法見 README「A. 一次性設定」）；{NIC_HINT}")
     ps = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
           "Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |"
           # 用 [Console]::Out 直接寫，避免 PowerShell 依視窗寬度折行
@@ -695,8 +706,213 @@ def query_nic(nic):
     if not found:
         cand = "；".join(f"{a}: {', '.join(v)}" for a, v in others.items()) or "（沒有）"
         raise NetFail("no_nic", f"找不到名稱為「{nic}」而且有 IPv4 的網路介面。有 IPv4 的介面：{cand}。"
-                                f"請修正 {INI} 的 [net] nic 後重新啟動 start_comtool.bat")
+                                f"請修正 {INI} 的 [net] nic；{NIC_HINT}")
     return found
+
+
+def kill_netbridges():
+    """結束這個 repo 的 netbridge.ps1（殘留，或 net_close 時沒有自行結束的）。回傳結束的 pid 清單。"""
+    ps = ("[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+          "Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" |"
+          " ForEach-Object { [Console]::Out.WriteLine([string]$_.ProcessId + '|' + $_.CommandLine) }")
+    try:
+        out = subprocess.run(["powershell.exe", "-NoProfile", "-Command", ps], capture_output=True,
+                             timeout=30, **no_window()).stdout.decode("utf-8", "replace")
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    target = win_path(NETBRIDGE).lower()
+    pids = []
+    for row in out.splitlines():
+        pid, sep, cmd = row.strip().partition("|")
+        if sep and pid.isdigit() and target in cmd.lower():
+            pids.append(int(pid))
+    for pid in pids:
+        kill_orphan({"pid": pid, "side": "win"})
+    if pids:
+        log(f"結束殘留的 netbridge：pid {'、'.join(map(str, pids))}")
+    return pids
+
+
+class NetBridge:
+    """WSL 模式：由 Windows 上的 netbridge.ps1 從 NIC2 連 DUT，再反向連回 hub。
+
+    hub 在 WSL 的 127.0.0.1:N 監聽（N 由系統分配），netbridge 經 localhostForwarding 連回來；
+    第一行是 PROBE（回 OK）或 OPEN 時給的編號，之後是原始資料流。控制訊息走 netbridge 的 stdin／stdout。"""
+
+    def __init__(self):
+        self.lock = threading.Lock()    # 啟動／結束
+        self.wlock = threading.Lock()   # waiters 與寫 stdin
+        self.proc = self.ls = None
+        self.waiters = {}               # 編號 → {"ev", "sock", "fail", "proc"}
+
+    def alive(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def ensure(self):
+        """netbridge 沒在執行（還沒啟動，或意外結束）就啟動；失敗丟 NetFail("bridge")。"""
+        with self.lock:
+            if not self.alive():
+                self._stop_locked(cleanup=False)
+                self._start_locked()
+
+    def stop(self):
+        """結束 netbridge 並清除殘留，回傳原本是否在執行。"""
+        with self.lock:
+            return self._stop_locked(cleanup=True)
+
+    def shutdown(self):
+        """hub 結束時用：只關閉 stdin（netbridge 讀到 EOF 就結束），不等待。"""
+        p = self.proc
+        if p:
+            try:
+                p.stdin.close()
+            except OSError:
+                pass
+
+    def _start_locked(self):
+        kill_netbridges()
+        ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        ls.bind(("127.0.0.1", 0))
+        ls.listen(16)
+        ls.settimeout(0.5)   # 別的執行緒 close 不會喚醒 accept，用輪詢
+        port = ls.getsockname()[1]
+        os.makedirs(LOGDIR, exist_ok=True)
+        err = open(NETBRIDGE_OUT, "ab")
+        try:
+            proc = subprocess.Popen(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                 "-File", win_path(NETBRIDGE), "-HubPort", str(port)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, **no_window())
+        except OSError as e:
+            ls.close()
+            raise NetFail("bridge", f"無法啟動 netbridge.ps1: {e}")
+        finally:
+            err.close()
+        self.proc, self.ls = proc, ls
+        ready = {"ev": threading.Event(), "error": None}
+        threading.Thread(target=self._accept, args=(ls,), daemon=True).start()
+        threading.Thread(target=self._reader, args=(proc, ready), daemon=True).start()
+        if not ready["ev"].wait(BRIDGE_READY_TIMEOUT) or ready["error"]:
+            why = ready["error"] or f"{BRIDGE_READY_TIMEOUT} 秒內沒有回報 READY"
+            self._stop_locked(cleanup=True)
+            log(f"netbridge 啟動失敗：{why}")
+            raise NetFail("bridge", f"netbridge 啟動失敗：{why}。可能是 WSL 的 localhostForwarding 失效（例如 Windows 睡眠喚醒後）："
+                                    f"先 net_close 再 net_open，還是不行就在 Windows 執行 wsl --shutdown。"
+                                    f"netbridge 的訊息見 {NETBRIDGE_OUT}")
+        log(f"netbridge 已啟動（反向連線 127.0.0.1:{port}）")
+
+    def _stop_locked(self, cleanup):
+        proc, ls = self.proc, self.ls
+        self.proc = self.ls = None
+        if ls:
+            ls.close()
+        was = proc is not None and proc.poll() is None
+        if proc:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proc.wait(3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            log(f"netbridge 已結束（exit {proc.returncode}）")
+        if cleanup:
+            kill_netbridges()   # WSL 上 kill 的只是 interop 的程序，Windows 上的 powershell 要另外結束
+        return was
+
+    def _reader(self, proc, ready):
+        for raw in iter(proc.stdout.readline, b""):
+            line = raw.decode("utf-8", "replace").strip()
+            if line == "READY":
+                ready["ev"].set()
+            elif line.startswith("PROBE_FAIL"):
+                ready["error"] = f"連不回 hub（{line[10:].strip()}）"
+                ready["ev"].set()
+            elif line.startswith("FAIL "):
+                f = line.split(" ", 3)
+                if len(f) >= 3:
+                    self._deliver(f[1], fail=(f[2], f[3] if len(f) > 3 else f[2]))
+            elif line:
+                log(f"netbridge: {line}")
+        rc = proc.wait()
+        if not ready["ev"].is_set():
+            ready["error"] = f"netbridge 結束了（exit {rc}）"
+            ready["ev"].set()
+        with self.wlock:
+            for w in self.waiters.values():
+                if w["proc"] is proc and not w["ev"].is_set():
+                    w["fail"] = ("bridge", f"netbridge 結束了（exit {rc}）")
+                    w["ev"].set()
+
+    def _accept(self, ls):
+        while self.ls is ls:
+            try:
+                s, _ = ls.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            threading.Thread(target=self._first_line, args=(s,), daemon=True).start()
+
+    def _first_line(self, s):
+        buf = b""
+        try:
+            s.settimeout(5)
+            while not buf.endswith(b"\n") and len(buf) < 64:   # 逐 byte 讀，不讀到後面的資料
+                d = s.recv(1)
+                if not d:
+                    break
+                buf += d
+        except OSError:
+            s.close()
+            return
+        key = buf.strip().decode("ascii", "replace")
+        if key == "PROBE":
+            try:
+                s.sendall(b"OK\n")
+            except OSError:
+                pass
+            s.close()
+        elif not self._deliver(key, sock=s):
+            log(f"netbridge 反向連線的編號不認得或已逾時：{key[:20]!r}")
+            s.close()
+
+    def _deliver(self, key, sock=None, fail=None):
+        with self.wlock:
+            w = self.waiters.get(key)
+            if not w or w["ev"].is_set():
+                return False
+            w["sock"], w["fail"] = sock, fail
+            w["ev"].set()
+            return True
+
+    def open(self, src, host, port):
+        """請 netbridge 從 src（NIC2 位址）連 host:port，回傳反向連回來的 socket；失敗丟 NetFail。"""
+        self.ensure()
+        proc = self.proc
+        key = os.urandom(8).hex()
+        w = {"ev": threading.Event(), "sock": None, "fail": None, "proc": proc}
+        with self.wlock:
+            self.waiters[key] = w
+            try:
+                proc.stdin.write(f"OPEN {key} {src} {host} {port}\n".encode("ascii"))
+                proc.stdin.flush()
+            except (OSError, ValueError, AttributeError) as e:
+                self.waiters.pop(key, None)
+                raise NetFail("bridge", f"無法送指令給 netbridge: {e}")
+        w["ev"].wait(BRIDGE_OPEN_TIMEOUT)
+        with self.wlock:
+            self.waiters.pop(key, None)
+            sock, fail = w["sock"], w["fail"]
+            w["ev"].set()   # 之後才到的反向連線會被 _deliver 拒絕並關閉
+        if sock:
+            sock.settimeout(None)
+            return sock
+        if fail:
+            raise NetFail(*fail)
+        raise NetFail("timeout", f"netbridge {BRIDGE_OPEN_TIMEOUT} 秒內沒有連回或回報（連 {host}:{port}）")
 
 
 def pick_source(addrs, host):
@@ -767,6 +983,24 @@ tftp_root =        ; TFTP 根目錄，留空表示自動讀 tftpd64.ini
 nic =              ; 接 DUT 的網路卡（NIC2）名稱，建議用純英文；只有存取 DUT 網路介面時需要"""
 
 
+def _parse_ini():
+    cp = configparser.ConfigParser(inline_comment_prefixes=(";", "#"), interpolation=None)
+    with open(INI, encoding="utf-8-sig") as f:
+        cp.read_file(f)
+    return cp
+
+
+def read_ini_nic():
+    """net_open 時重讀 comhub.ini 的 [net] nic（改了不用重新啟動 hub）；沒有檔案或沒填回傳 None。"""
+    if not os.path.exists(INI):
+        return None
+    try:
+        cp = _parse_ini()
+    except (OSError, configparser.Error, UnicodeDecodeError) as e:
+        raise NetFail("no_nic", f"{INI} 格式錯誤: {e}")
+    return cp.get("net", "nic", fallback="").strip() or None
+
+
 def load_ini(with_ssh=True):
     """讀 comhub.ini，回傳 (ssh spec 清單, tftp_root, 是否略過了 [ssh], nic)；沒有檔案回傳 ([], None, False, None)。
 
@@ -774,10 +1008,8 @@ def load_ini(with_ssh=True):
     WSL 模式的 hub 監聽 unix socket，套用它會讓 hub 無法啟動。"""
     if not os.path.exists(INI):
         return [], None, False, None
-    cp = configparser.ConfigParser(inline_comment_prefixes=(";", "#"), interpolation=None)
     try:
-        with open(INI, encoding="utf-8-sig") as f:
-            cp.read_file(f)
+        cp = _parse_ini()
     except (OSError, configparser.Error, UnicodeDecodeError) as e:
         sys.exit(f"{INI} 格式錯誤: {e}")
     specs, skipped = [], False
@@ -795,11 +1027,11 @@ def load_ini(with_ssh=True):
 
 
 class Hub:
-    def __init__(self, listen, tftp_root, tftp_src, max_size, nic=None, net_addrs=None):
+    def __init__(self, listen, tftp_root, tftp_src, max_size, net_addrs=None, bridge=None):
         self.listen, self.tftp_root, self.tftp_src, self.max_size = listen, tftp_root, tftp_src, max_size
         self.put_lock = threading.Lock()
-        self.nic = nic
         self.net_addrs = net_addrs   # --net-addr（測試用）：不查 NIC2，直接用這些位址
+        self.bridge = bridge         # WSL：NetBridge（經 netbridge.ps1 連 DUT）；None 表示 hub 自己連
         self.net = None              # net_open 後：{"nic", "addrs": [IPv4Interface]}
         self.net_lock = threading.Lock()
 
@@ -877,12 +1109,15 @@ class Hub:
             if self.net_addrs:
                 nic, addrs = "--net-addr", list(self.net_addrs)
             else:
-                nic, addrs = self.nic, query_nic(self.nic)
-            with self.net_lock:
-                self.net = {"nic": nic, "addrs": addrs}
+                nic = read_ini_nic()
+                addrs = query_nic(nic)
             resp = {"ok": True, "nic": nic, "addrs": [str(a) for a in addrs]}
             if host:
                 resp["src"] = pick_source(addrs, host)
+            if self.bridge:
+                self.bridge.ensure()
+            with self.net_lock:
+                self.net = {"nic": nic, "addrs": addrs}
         except NetFail as e:
             log(f"net_open 失敗（host {host}）：{e}")
             return {"ok": False, "reason": e.reason, "error": str(e)}
@@ -892,6 +1127,8 @@ class Hub:
     def net_close(self):
         with self.net_lock:
             was, self.net = self.net, None
+        if self.bridge:
+            self.bridge.stop()
         log("net_close" + ("" if was else "（原本就沒有開啟）"))
         return {"ok": True, "message": "已關閉 DUT 網路存取" if was else "DUT 網路存取原本就沒有開啟"}
 
@@ -905,19 +1142,15 @@ class Hub:
             if not isinstance(port, int) or not 0 < port < 65536:
                 raise NetFail("not_allowed", f"port 錯誤: {port}")
             src = pick_source(net["addrs"], host)
-            try:
-                dut = socket.create_connection((host, port), NET_CONNECT_TIMEOUT, source_address=(src, 0))
-            except ConnectionRefusedError as e:
-                raise NetFail("refused", f"{host}:{port} 拒絕連線: {e}")
-            except socket.timeout:
-                raise NetFail("timeout", f"連 {host}:{port} 逾時（{NET_CONNECT_TIMEOUT} 秒）")
-            except OSError as e:
-                raise NetFail("unreachable", f"無法連到 {host}:{port}: {e}")
+            if self.bridge:
+                dut = self.bridge.open(src, host, port)
+            else:
+                dut = self.direct_connect(src, host, port)
         except NetFail as e:
             log(f"connect {host}:{port} 失敗：{e.reason}，{e}")
             js.send({"ok": False, "reason": e.reason, "error": str(e)})
             return
-        log(f"connect {host}:{port}（來源 {src}）")
+        log(f"connect {host}:{port}（來源 {src}{'，經 netbridge' if self.bridge else ''}）")
         dut.settimeout(None)
         js.sock.settimeout(None)
         js.send({"ok": True, "src": src})
@@ -925,6 +1158,17 @@ class Hub:
         if early:
             dut.sendall(early)
         relay(js.sock, dut, half_close=True)
+
+    @staticmethod
+    def direct_connect(src, host, port):
+        try:
+            return socket.create_connection((host, port), NET_CONNECT_TIMEOUT, source_address=(src, 0))
+        except ConnectionRefusedError as e:
+            raise NetFail("refused", f"{host}:{port} 拒絕連線: {e}")
+        except socket.timeout:
+            raise NetFail("timeout", f"連 {host}:{port} 逾時（{NET_CONNECT_TIMEOUT} 秒）")
+        except OSError as e:
+            raise NetFail("unreachable", f"無法連到 {host}:{port}: {e}")
 
     def put(self, js, req):
         name = str(req.get("name", ""))
@@ -1055,12 +1299,19 @@ def main():
     ap.add_argument("--max-size", type=int, default=256, help="傳檔大小上限（MB），預設 256")
     ap.add_argument("--net-addr", action="append", default=[], metavar="IP/PREFIX",
                     help="測試用：DUT 網路存取不查 NIC2，直接使用這些位址（可重複指定，例如 127.0.0.1/8）")
+    ap.add_argument("--net-bridge", action="store_true",
+                    help="測試用：搭配 --net-addr 時也經 netbridge.ps1 連線（WSL 上沒有 NIC2 也能測 netbridge）")
     a = ap.parse_args()
     ini_specs, ini_tftp, ini_ssh_skipped, ini_nic = load_ini(with_ssh=IS_WIN)
     try:
         net_addrs = [ipaddress.IPv4Interface(x) for x in a.net_addr]
     except ValueError as e:
         sys.exit(f"--net-addr 格式錯誤: {e}")
+    # WSL 上的 hub 連不到 DUT，要經 Windows 端的 netbridge.ps1；--net-addr（測試）預設由 hub 直接連
+    has_ps = shutil.which("powershell.exe") is not None
+    if a.net_bridge and (IS_WIN or not has_ps):
+        sys.exit("--net-bridge 只能在 WSL（有 powershell.exe）上使用")
+    use_bridge = not IS_WIN and has_ps and (a.net_bridge or not net_addrs)
     specs = a.ssh or ini_specs
     if IS_WIN and not specs and not a.listen:
         sys.exit(f"找不到 {INI}，不知道要連哪台 build server。\n\n"
@@ -1093,7 +1344,7 @@ def main():
     os.makedirs(LOGDIR, exist_ok=True)
     _log_file = open(os.path.join(LOGDIR, "comhub.log"), "a", encoding="utf-8")
     ls = make_listener(addr)
-    hub = Hub(addr, root, src, a.max_size << 20, nic=ini_nic, net_addrs=net_addrs)
+    hub = Hub(addr, root, src, a.max_size << 20, net_addrs=net_addrs, bridge=NetBridge() if use_bridge else None)
 
     def stop(*_):
         sys.exit(0)
@@ -1108,10 +1359,14 @@ def main():
     if root and not os.path.isdir(root):
         log(f"警告：TFTP 根目錄不存在: {root}")
     if net_addrs:
-        log(f"DUT 網路存取使用 --net-addr：{'、'.join(str(x) for x in net_addrs)}（測試用，不查 NIC2）")
-    elif IS_WIN:
-        log(f"DUT 網路存取的 NIC2：{ini_nic or '未設定（comhub.ini 的 [net] nic）'}")
+        log(f"DUT 網路存取使用 --net-addr：{'、'.join(str(x) for x in net_addrs)}（測試用，不查 NIC2"
+            f"{'，經 netbridge' if use_bridge else '，hub 直接連'}）")
+    elif IS_WIN or use_bridge:
+        log(f"DUT 網路存取的 NIC2：{ini_nic or '未設定（comhub.ini 的 [net] nic）'}（net_open 時重讀）"
+            f"{'，經 netbridge.ps1 連線' if use_bridge else ''}")
     atexit.register(stop_tunnels)
+    if hub.bridge:
+        atexit.register(hub.bridge.shutdown)
     for host, sock in tunnels:
         t = Tunnel(host, sock, addr[1])
         _tunnels.append(t)
