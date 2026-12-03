@@ -752,3 +752,21 @@ Get-Content -Wait $env:LOCALAPPDATA\comtool\log\COM3.log         # SSH 模式：
 - WSL 模式 netbridge 反向連回 WSL 的 `127.0.0.1:N` 沒有驗證（只用編號對應連線）；前提是本機 Windows 只有一位使用者。
 - 設備的密碼或金鑰不要寫進這個目錄的任何檔案。DUT 的帳密使用時才由 Claude 請你輸入，也不會放在 curl 的命令列參數（見「HTTPS 與登入」）。
 - 透過 MCP 的 `com_send` 送出的密碼會留在 Claude Code 的對話紀錄裡（設備畫面上只會顯示 `*`）。
+
+## 開發與驗證
+
+沒有建置流程、測試套件或 lint，用以下方式檢查：
+
+```bash
+python3 -m py_compile comd.py comhub.py hubclient.py comtool_mcp.py comsend comput   # 語法檢查
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+              '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | python3 comtool_mcp.py   # 不接硬體測 MCP
+python3 comhub.py --listen unix:/tmp/t/h.sock --tftp-root /tmp/t/tftp &              # 單獨測 hub
+COMTOOL_HUB=unix:/tmp/t/h.sock ./comput <檔案>
+```
+
+- 單獨測 hub 時不要用預設的 `<repo>/comtool.sock`，SSH 模式下它是 sshd 建立的入口。
+- DUT 網路、netbridge、tunnel 的測試參數（`--net-addr`、`--net-bridge`、`--ssh`）見 comhub.py 開頭說明。
+- 不要在 Windows 上自己寫臨時的 PowerShell 網路程式（TcpClient＋GetStream）測試，會被防毒的 AMSI 當成 reverse shell 擋下並跳警告。
+- 改了 `comtool_mcp.py`／`hubclient.py` 要重開 Claude Code session 才會載入；改了 `comhub.py`／`comd.py` 要重啟 hub（SSH 模式要先把檔案複製到 Windows，見 INSTALL.md W1，再重新雙擊 `start_comtool.bat`）。
+- 接硬體的端到端測試：`./comd.py COM3` 前景執行看到 READY，另一個終端機 `./comsend COM3 "" 1` 送一次 Enter。
