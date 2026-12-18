@@ -1417,6 +1417,7 @@ def main():
         log(f"DUT 網路存取的 NIC2：{ini_nic or '未設定（comhub.ini 的 [net] nic）'}（net_open 時重讀）"
             f"{'，經 netbridge.ps1 連線' if use_bridge else ''}")
     atexit.register(stop_tunnels)
+    atexit.register(log, "comhub 結束")   # 正常結束（Ctrl+C、SIGTERM）時才有；被強制結束時不會執行
     threading.Thread(target=keep_open_watchdog, daemon=True).start()
     if hub.bridge:
         atexit.register(hub.bridge.shutdown)

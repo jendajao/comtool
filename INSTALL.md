@@ -242,14 +242,14 @@ ssh -o BatchMode=yes <帳號>@<build server IP> true    # 不需要輸入任何�
 
 **W4. 👤 雙擊 `start_comtool.bat` 啟動 hub（每次要用 comtool 之前）**
 
-在檔案總管打開 `%LOCALAPPDATA%\comtool`，雙擊 `start_comtool.bat`。視窗中看到下列訊息就表示成功：
+在檔案總管打開 `%LOCALAPPDATA%\comtool`，雙擊 `start_comtool.bat`。會另開一個標題為「comtool hub」的視窗，看到下列訊息就表示成功：
 
 ```
 comhub 啟動：windows，監聽 tcp:7000，TFTP 根目錄 ...
 [tunnel <build server IP>] tunnel 已建立：...
 ```
 
-- 使用 comtool 期間**請讓這個視窗保持開啟**；關閉視窗（或按 Ctrl+C）就會結束 hub 與 tunnel。
+- 使用 comtool 期間**請讓這個視窗保持開啟**；關閉視窗（或按 Ctrl+C）就會結束 hub 與 tunnel。按 Ctrl+C 後視窗會停在命令提示字元，看完訊息再關閉。
 - 找不到 `comhub.ini` 時，視窗會顯示要怎麼產生它（回到步驟 7）。
 - 連不上 build server 時，視窗會顯示 ssh 的錯誤訊息，hub 會每隔一段時間自動重試；同樣的紀錄也在 `%LOCALAPPDATA%\comtool\log\comhub.log`。
 

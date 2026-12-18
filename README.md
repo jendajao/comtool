@@ -199,7 +199,7 @@ nic = test                         ; NIC2 的介面名稱（接 DUT 的網路卡
   Get-NetIPConfiguration | ForEach-Object { [pscustomobject]@{ Name = $_.InterfaceAlias; IPv4 = ($_.IPv4Address.IPAddress -join ', '); Prefix = ($_.IPv4Address.PrefixLength -join ', '); Gateway = ($_.IPv4DefaultGateway.NextHop -join ', '); Status = $_.NetAdapter.Status } } | Format-Table -AutoSize
   ```
 - NIC2 的介面名稱**建議改成純英文**（在「網路連線」裡重新命名，例如 `test`、`dut`）。PowerShell 5.1 與 Windows 命令列預設用 cp950，中文名稱容易在傳遞時變成亂碼。hub 的查詢不把介面名稱放進命令列，中文名稱照理也能用，只是比較不保險。找不到這個名稱的介面時，`net_open` 會失敗並列出有 IPv4 的介面。
-- 執行後會開一個 console 視窗，顯示 hub 與 tunnel 的紀錄（同時寫進 `log/comhub.log`）。關閉視窗或按 Ctrl+C 就會結束 hub，並一併結束它啟動的 ssh.exe。
+- 雙擊後批次檔會另開一個標題為「comtool hub」的視窗執行 hub（雙擊的那個視窗會馬上關閉），顯示 hub 與 tunnel 的紀錄（同時寫進 `log/comhub.log`）。文件中「start_comtool.bat 的視窗」指的就是這個視窗。按 Ctrl+C 結束 hub 後，視窗會停在命令提示字元，讓你看最後的訊息，再自己關閉；直接關閉視窗也會結束 hub。
 - 要同時連多台 build server 時，直接執行 `comhub.py` 並重複指定 `--ssh 帳號@IP:<repo>/comtool.sock`。
 
 ### B. 在本機 Windows 雙擊 start_comtool.bat，hub 建立 tunnel
@@ -242,7 +242,7 @@ sequenceDiagram
 
 - ①～③ 和斷線後的重建都是 hub 自動進行的，不需要再操作。
 - tunnel 的建立、失敗原因、重連都會顯示在 `start_comtool.bat` 的視窗上，也會寫進 Windows 上的 `log/comhub.log`。
-- 關閉 `start_comtool.bat` 的視窗，hub 和 tunnel 就會結束，build server 上就不能再用 comtool；comd 不受影響，會繼續執行。
+- 關閉 `start_comtool.bat` 的視窗，hub 和 tunnel 就會結束，build server 上就不能再用 comtool；hub 啟動的 comd 也會一起結束（見「MCP server → 生命週期」）。
 - ① 失敗時（網路不通、需要輸入密碼）hub 不會卡住（`BatchMode=yes`），會在 log 留下原因，稍後再試。
 
 ### C. Claude 操作 COM port 時（MCP 工具 com_*）
