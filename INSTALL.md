@@ -214,7 +214,7 @@ build server 上的 Claude 碰不到你的 Windows，以下步驟請自己在本
 **W1. 👤 把 repo 複製到 Windows**
 
 ```powershell
-scp -r jenda@192.168.2.201:~/tools/comtool comtool
+scp -r jenda@192.168.2.201:~/tools/comtool/* comtool
 ```
 
 步驟 7 產生的 `comhub.ini` 會一起複製過來。之後更新時（`comhub.py`、`comd.py`、`hubclient.py`、`bridge.ps1`、`start_comtool.bat` 有修改），重新執行同一個指令覆蓋，再重新啟動 hub（關閉 `start_comtool.bat` 的視窗後再雙擊）。
@@ -280,7 +280,8 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
 
 ## 更新或搬移 repo
 
-- 只是 `git pull` 更新：不用重新安裝；如果 `comtool_mcp.py`／`hubclient.py` 有更新，**👤 重開 Claude Code 的 session**。如果 `comhub.py`／`comd.py` 有更新，也要讓 hub 重新啟動（WSL 模式：結束 `comhub.py` 的 process，MCP 下次會自動啟動；SSH 模式：**👤 重做 W1**，再關閉並重新雙擊 `start_comtool.bat`）。
+- 只是 `git pull` 更新：不用重新安裝；如果 `comtool_mcp.py`／`hubclient.py` 有更新，**👤 重開 Claude Code 的 session**。如果 `comhub.py`／`comd.py` 有更新，也要讓 hub 重新啟動（WSL 模式：結束 `comhub.py` 的 process，MCP 下次會自動啟動；SSH 模式：**👤 重做 W1**，再關閉並重新雙擊 `start_comtool.bat`）。`bridge.ps1` 有更新時，SSH 模式同樣要 **👤 重做 W1**。
+- hub 協定升版時（例如升到 3，新增 keep_open），新版 MCP 連舊版 hub 時 `com_open` 會回報 hub 是舊版：MCP 與 hub 都要更新，也就是上一項的兩個動作都要做。
 - 搬移 repo 位置：用 `claude mcp remove -s <scope> comtool` 移除舊註冊，再依步驟 4-3 重新註冊。SSH 模式還要更新 `comhub.ini` 的 `repo`（重做步驟 7），再 **👤 重做 W1**。
 
 ## 移除
@@ -289,6 +290,6 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
 claude mcp remove -s user comtool                    # 依當初註冊的 scope
 ```
 
-移除前請先結束所有 comd（或在 Claude Code 中呼叫 `com_close`），否則 COM port 會一直被佔用。repo 與 `log/` 需要時再自行刪除。
+移除前請先結束所有 comd（在 Claude Code 中呼叫 `com_close`，或 SSH 模式關閉 `start_comtool.bat` 的視窗），否則 COM port 會一直被佔用。repo 與 `log/` 需要時再自行刪除。
 
 SSH 模式的 Windows 端（👤 使用者手動）：關閉 `start_comtool.bat` 的視窗，再刪除 `%LOCALAPPDATA%\comtool`。

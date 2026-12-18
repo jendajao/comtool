@@ -82,7 +82,7 @@ flowchart LR
 
 圖中的 `repo/` 指 repo 所在的目錄（SSH 模式是 build server 上的 repo 路徑）。
 
-- hub 是長駐的程式，comd 平常不執行：`com_open` 時才由 hub 啟動 comd，comd 再啟動 bridge 開啟 COM port；`com_close` 時由 hub 結束。
+- hub 是長駐的程式，comd 平常不執行：`com_open` 時才由 hub 啟動 comd，comd 再啟動 bridge 開啟 COM port；`com_close` 時由 hub 結束。MCP 結束、MCP 太久沒送 keep_open、Windows 上的 hub 結束時也會結束（見「MCP server → 生命週期」）。
 - client（MCP、comput）只連 `comtool.sock` 這一個入口，comd 的 `700N` 只在 hub 那台機器上監聽。傳檔、控制請求、多個 COM port 的 console 都送到 hub，由 hub 依請求內容分派；SSH 模式下它們是同一條 SSH 連線裡的不同 channel。
 
 存取 DUT 網路介面（`net_open`）時，路徑多了 MCP 前面的 `net-*.sock` 與 hub 後面的 NIC2（詳見「存取 DUT 網路介面（net_open）」）：
@@ -275,7 +275,8 @@ sequenceDiagram
 
 - ① 之前，MCP 會先檢查 `comtool.sock` 的擁有者是不是自己。
 - ③ 失敗時（Windows 上的 hub 沒有執行），ssh.exe 會關閉這個 channel，MCP 會回報「本機 Windows 的 comhub.py 沒有在執行」。
-- 控制請求（list、open、close、log、put）在 ⑥ 之後就關閉連線。attach（`com_open` 建立）會保持連線，之後這條連線傳的就是 console 的原始資料。
+- 控制請求（list、open、close、log、put、keep_open）在 ⑥ 之後就關閉連線。attach（`com_open` 建立）會保持連線，之後這條連線傳的就是 console 的原始資料。
+- `com_open` 之後，MCP 每 60 秒自動送一次 keep_open（「這些 port 我還在用，請保持開啟」），走的也是上圖的路徑；hub 回報每個 port 是否仍開啟（見「MCP server → 生命週期」）。
 - 同時有多個請求（例如 attach COM1、attach COM3、傳檔）時，每個都是同一條 SSH 連線裡各自的 channel，互不影響。
 
 ### C2. com_open／com_close 時 hub 與 comd 的動作
@@ -295,7 +296,7 @@ sequenceDiagram
     Note over BR: ④ 開啟 COM1
     BR-->>COMD: stderr 輸出「OPENED」
     Note over COMD: ⑤ 寫入 log/COM1.pid
-    Note over HUB: ⑥ 看到 pidfile
+    Note over HUB: ⑥ 看到 pidfile，開始 keep_open 管理
     HUB-->>MCP: ok
     MCP->>HUB: attach COM1
     HUB->>COMD: ⑦ connect 127.0.0.1:7001
@@ -319,7 +320,7 @@ sequenceDiagram
     HUB-->>MCP: ok
 ```
 
-- comd 已經在執行時（例如上次沒有 `com_close`，或你手動執行的 comd），`com_open` 會跳過 ①～⑥，直接 attach。
+- comd 已經在執行時（例如另一個 Claude Code session 開的、你手動執行的、上一個 hub 留下的 comd），`com_open` 會跳過 ①～⑥，直接 attach。手動執行的和上一個 hub 留下的 comd 不受 keep_open 管理，`com_open` 會提示用完要 `com_close`。
 - ④ 失敗時（COM port 被占用），comd 會結束，hub 回傳錯誤：
   - 有 comtool 自己殘留的 comd／bridge 時，錯誤訊息會列出它們的 pid，請先 `com_close` 清除再開。
   - 沒有的話，就是被其他程式占用（例如 Tera Term、PuTTY 直接開 COM port），請關閉該程式後再開。hub 不會結束其他程式。
@@ -328,6 +329,7 @@ sequenceDiagram
 ### D. 斷線、重連時
 
 - SSH 連線斷掉時，所有經過 tunnel 的連線（包括 attach）都會中斷，MCP 的 `com_send` 會回傳 `closed`。本機的 hub 和 comd 不受影響，comd 也會繼續寫 log。
+- 但斷線期間 hub 收不到 MCP 的 keep_open：**約 3.5 分鐘內**重連不受影響；超過的話 hub 會關閉 comd、釋放 COM port，重連後要重新 `com_open`。
 - hub 會自動重建 tunnel（B）。sshd 斷線時不會刪除 `comtool.sock`（`StreamLocalBindUnlink` 預設是 `no`），所以第一次重建通常會失敗，hub 會用清理程式刪掉殘留的 socket 再重試，**不需要你做任何操作**。
 - tunnel 重建後，呼叫 `com_open` 就會重新 attach。
 - MCP 如果剛好在重建期間連線，會收到「comtool.sock 沒有人監聽」之類的錯誤（MCP 也會順手刪除殘留的 socket），等幾秒再試即可。
@@ -565,10 +567,11 @@ claude mcp add -s user comtool -- "$(command -v python3)" <repo 路徑>/comtool_
 | `matched` | 符合 `expect`；符合後會再多收 0.15 秒內接著到的資料，避免輸出被切成兩段 |
 | `timeout` | 逾時，`expect` 沒有符合 |
 | `idle` | 沒有指定 `expect`，而且一段時間內沒有新資料 |
-| `closed` | 與 comd 的連線中斷了（comd 結束，或 SSH 斷線） |
+| `closed` | 與 comd 的連線中斷了（comd 結束，或 SSH 斷線）。由 keep_open 判定中斷時，下一行會寫出原因（見下方） |
 
 使用注意：
 
+- keep_open 判定連線中斷時（hub 回報 port 已關閉，或連續 3 次沒收到 hub 回應），MCP 不會自動重開；之後的 `com_send`／`com_read` 會回傳原因，例如「hub 回報 COM3 已關閉（comd 已結束），請重新 com_open」「連續 3 次沒收到 hub 的 keep_open 回應（hub 未執行或 SSH tunnel 斷線…）」。
 - `com_send` 的回傳會**包含送出前還沒讀過的輸出**（例如你從 telnet 操作的內容），不會漏掉；但 `expect` 只比對送出之後收到的資料。
 - 使用 `raw=true` 可以送控制字元，例如 `\x03`（Ctrl+C）、`\x11`（Ctrl+Q），或分頁時要按的 `g`、空白鍵。
 - 去掉 ANSI 碼的規則：游標定位碼換成換行，其他 CSI 序列刪除，`\r` 也刪除。這樣全螢幕的登入畫面也能讀成一行一行的文字。
@@ -578,7 +581,12 @@ claude mcp add -s user comtool -- "$(command -v python3)" <repo 路徑>/comtool_
 ### 生命週期
 
 - MCP server 跟著 Claude Code 的 session 啟動和結束；結束時只會關閉自己的連線。
-- **comd 由 hub 按需啟動與結束**，不會跟著 Claude Code 或 hub 結束。所以你的 PuTTY／telnet 不會斷線，log 也會繼續記錄；但用完要記得呼叫 `com_close`（或手動結束 comd），否則 COM port 會一直被佔用。
+- **comd 由 hub 按需啟動與結束**。除了 `com_close`，以下情況也會結束 comd、釋放 COM port（PuTTY／telnet 連著也一樣，會一起斷線）：
+  - **MCP 正常結束**（Claude Code 的 session 結束）：MCP 會關閉自己用 `com_open` 啟動的 port。
+  - **keep_open 逾時**：`com_open` 之後，MCP 每 60 秒送一次 keep_open 給 hub；hub 超過 210 秒（連續 3 次，再多留半個間隔）沒收到，就關閉該 port。涵蓋 MCP 被強制結束、SSH 斷線太久、build server 重開機等 MCP 來不及關閉的情況。hub 只記每個 port 最後一次收到 keep_open 的時間，同時有兩個 session 用同一個 port 時，任一個還在送就不會關。
+  - **Windows 上的 hub 結束**（關閉 `start_comtool.bat` 的視窗、被強制結束）：hub 啟動時把自己放進 Job Object，它啟動的 comd、bridge 都繼承這個 job，一定跟著結束（ssh.exe 見下方，強制結束時可能殘留）。WSL 模式的 comd 是 Linux 程序，不會跟著 hub 結束，靠 keep_open 逾時或 `com_close`。
+- **不受 keep_open 管理**：你手動執行的 comd，以及上一個 hub 留下的 comd（只會發生在 WSL 模式），不會被自動關閉，用完要 `com_close`。
+- comd 也用 Job Object 綁住 bridge：comd 不論怎麼結束（包括被工作管理員結束、當掉），bridge 都會跟著結束，COM port 隨之釋放。bridge 本身遇到任何讀寫錯誤（例如 comd 不見了）也會關閉 COM port 後結束。
 - `com_close` 除了結束 comd，也會找出並結束這個 COM port 殘留的 comd／bridge（只限這個 repo 目錄下的 comd.py、bridge.ps1），例如 pidfile 被刪掉後還在執行的 comd。
 - hub 長駐：在 WSL 模式由 MCP 在背景啟動，之後一直執行；在 SSH 模式由你雙擊 `start_comtool.bat` 啟動，執行期間負責維持 tunnel（斷線自動重建），關閉視窗就結束。
 - SSH 模式的 hub 結束時，會一併結束它啟動的 ssh.exe。hub 如果是被強制結束（例如工作管理員），ssh.exe 可能還在，仍然會把連線轉到 `127.0.0.1:7000`；新的 hub 啟動後可以直接接手，不影響使用。新的 hub 的清理程式會發現入口已經連到自己（問候訊息裡帶有 hub 的識別碼），就不會重複建立 tunnel，只會定期確認入口還在。
@@ -634,6 +642,8 @@ READY COM3@115200 tcp://127.0.0.1:7003
 ```
 
 之後 client 連線或離線時，也會印出一行訊息。要結束時按 `Ctrl+C`，或送 SIGTERM，COM port 會隨之釋放。
+
+手動執行的 daemon 不受 keep_open 管理，不會被 hub 自動關閉（見「MCP server → 生命週期」）。
 
 > **注意**：daemon 執行期間，COM port 會被佔用，Tera Term／PuTTY **不能**直接開啟該 COM port。要直接用 COM port 時，請先結束 daemon；改連 TCP port 的話，則可以跟 daemon 同時使用。
 
@@ -721,9 +731,12 @@ Get-Content -Wait $env:LOCALAPPDATA\comtool\log\COM3.log         # SSH 模式：
 | `comsend` 顯示「無法連到 COMx」 | comd 沒有在執行，或 TCP port 不是預設值（請設定 `COMSEND_PORT`）。 |
 | PuTTY 看不到自己輸入的字 | 請確認 Connection type 選 Telnet，且 Terminal → Local echo 維持 Auto。 |
 | Windows telnet 連不上 | 請確認用的是 `telnet 127.0.0.1 7003`（用空白隔開、用 127.0.0.1）。 |
-| 結束 daemon 後，COM port 仍被佔用 | 可能殘留 comd 或 `powershell.exe`（bridge）程序。依序處理：① 呼叫 `com_close`，它會清除這個 COM port 殘留的 comd／bridge。② 還是不行的話，在 Windows PowerShell 執行 `Get-CimInstance Win32_Process \| Where-Object { $_.CommandLine -match 'bridge\.ps1\|comd\.py' } \| Select-Object ProcessId, CommandLine` 找出來，再 `Stop-Process -Id <pid>`。③ USB 轉 serial 在開啟狀態下被拔掉時，bridge 可能卡在驅動程式裡結束不了，請重新插拔 USB。 |
+| 結束 daemon 後，COM port 仍被佔用 | 正常情況下 comd 結束時 bridge 會跟著結束（Job Object）。仍被佔用時，可能殘留 comd 或 `powershell.exe`（bridge）程序。依序處理：① 呼叫 `com_close`，它會清除這個 COM port 殘留的 comd／bridge。② 還是不行的話，在 Windows PowerShell 執行 `Get-CimInstance Win32_Process \| Where-Object { $_.CommandLine -match 'bridge\.ps1\|comd\.py' } \| Select-Object ProcessId, CommandLine` 找出來，再 `Stop-Process -Id <pid>`。③ USB 轉 serial 在開啟狀態下被拔掉時，bridge 可能卡在驅動程式裡結束不了，請重新插拔 USB。 |
 | Claude Code 裡看不到 `com_*` 工具 | 剛註冊或剛修改 `comtool_mcp.py`，請重開 session；用 `/mcp` 確認 comtool 是不是 connected。 |
 | `com_open` 回傳「comd 啟動失敗」 | 錯誤訊息會附在回傳內容裡，完整紀錄在 `log/COMx.comd.out`；常見原因是 COM port 被其他程式佔用。 |
+| `com_send`／`com_read` 回傳「hub 回報 COMx 已關閉」 | comd 已經結束：可能是 keep_open 逾時（例如 SSH 斷線超過約 3.5 分鐘）、其他人 `com_close`、hub 重新啟動，或 comd 異常結束。原因看 `log/comhub.log` 與 `log/COMx.comd.out`；要繼續用就重新 `com_open`。 |
+| `com_send`／`com_read` 回傳「連續 3 次沒收到 hub 的 keep_open 回應」 | hub 沒有執行（SSH 模式：`start_comtool.bat` 的視窗被關掉），或 SSH tunnel 斷線。hub 這時通常也已經因為 keep_open 逾時關閉了 port。確認 hub 在執行、tunnel 恢復後重新 `com_open`。 |
+| `com_open` 回傳「comhub.py 是舊版…不支援 keep_open」 | hub 還是舊版。SSH 模式請重做 INSTALL.md W1，再關閉並重新雙擊 `start_comtool.bat`；WSL 模式請結束 `comhub.py` 的 process，下次會自動啟動新版。 |
 | `com_send` 一直 `timeout` | `expect` 沒有比對到，例如大小寫不同（`-- more --` 是小寫），或設備停在分頁提示。用 `com_read` 看目前收到的內容。 |
 | `com_list` 顯示 comd 執行中，但其實已經結束 | `com_list` 會自動清掉殘留的 pidfile；如果仍然異常，請手動刪除 `log/COMx.pid`。 |
 | 「找不到 `<repo>/comtool.sock`」 | SSH 模式：tunnel 沒有建立。確認本機 Windows 的 hub 有執行（`start_comtool.bat` 的視窗還開著），而且 `comhub.ini` 的 `user`、`host`、`repo` 設定正確（repo 要跟 build server 上的 repo 位置一致）；原因看 Windows 上的 `log/comhub.log`。 |

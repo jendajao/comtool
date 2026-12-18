@@ -12,6 +12,8 @@ usage: comd COMx [--baud 115200] [--port 7000+x]
 """
 import argparse, atexit, os, re, signal, socket, subprocess, sys, threading
 
+from hubclient import kill_on_close_job
+
 HERE = os.path.dirname(os.path.realpath(__file__))
 IAC, SB, SE = 255, 250, 240
 WILL, WONT, DO, DONT = 251, 252, 253, 254
@@ -150,6 +152,11 @@ def main():
     pr = subprocess.Popen(
         ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", ps1, com, str(a.baud)],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+    # Windows：comd 被強制結束（TerminateProcess，stop()／atexit 不會執行）時，由 Job Object 結束 bridge，
+    # COM port 一定會釋放。WSL 上 bridge 是透過 interop 執行的 Windows 程序，靠 bridge.ps1 讀到 stdin EOF 結束。
+    err = kill_on_close_job(pr)
+    if err:
+        print(f"警告：無法把 bridge 加入 Job Object（comd 被強制結束時 bridge 可能殘留）: {err}", flush=True)
 
     def stop(*_):
         try:

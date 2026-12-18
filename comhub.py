@@ -14,6 +14,9 @@ usage: comhub.py [--listen unix:PATH|tcp:PORT] [--ssh USER@HOST:REMOTE_SOCK ...]
 
 協定（JSON 一行一個訊息）：連線後 hub 先送問候訊息，client 送一個請求：
   info / list / open / close / log：回一個 JSON 後關閉
+    open 帶 keep_open: true 時，這個 hub 啟動的 comd 受 keep_open 管理（手動執行的、上一個 hub 留下的不受管理）
+  keep_open：ports（COM port 清單）；回 {"ports": {"COM3": "open"|"closed"}}，並更新受管理 port 的時間。
+    受管理的 port 超過 KEEP_OPEN_INTERVAL × (KEEP_OPEN_MISS + 0.5) 秒沒收到 keep_open，hub 就關閉它
   attach：回 ok 後，連線變成與 comd 對接的原始資料流
   put：回 same（已有相同檔案）或 ready；ready 後 client 送 size 個位元組，hub 驗證 md5 後回結果
   net_open / net_close：開啟（查 NIC2、檢查 host）／關閉 DUT 網路存取，回一個 JSON 後關閉
@@ -22,8 +25,8 @@ usage: comhub.py [--listen unix:PATH|tcp:PORT] [--ssh USER@HOST:REMOTE_SOCK ...]
 import argparse, atexit, configparser, hashlib, ipaddress, json, os, re, shutil, signal, socket, stat, subprocess, sys
 import threading, time
 
-from hubclient import (CHUNK, HUB_TCP_PORT, DEFAULT_SOCK, JsonSock, file_md5, fmt_addr, norm_port,
-                       parse_addr)
+from hubclient import (CHUNK, HUB_TCP_PORT, DEFAULT_SOCK, KEEP_OPEN_INTERVAL, KEEP_OPEN_MISS, JsonSock, file_md5,
+                       fmt_addr, kill_on_close_job, norm_port, parse_addr)
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 LOGDIR = os.path.join(HERE, "log")
@@ -32,7 +35,8 @@ BRIDGE = os.path.join(HERE, "bridge.ps1")
 NETBRIDGE = os.path.join(HERE, "netbridge.ps1")
 NETBRIDGE_OUT = os.path.join(LOGDIR, "netbridge.out")
 INI = os.path.join(HERE, "comhub.ini")
-VERSION = 2   # 2：新增 net_open／net_close／connect
+VERSION = 3   # 2：新增 net_open／net_close／connect；3：新增 keep_open
+KEEP_OPEN_TIMEOUT = KEEP_OPEN_INTERVAL * (KEEP_OPEN_MISS + 0.5)   # 210 秒；多留半個間隔吸收請求延遲
 HUB_ID = os.urandom(6).hex()   # 這次執行的識別碼；tunnel 的清理程式用它分辨入口是不是連到自己
 IS_WIN = sys.platform == "win32"
 NAME_RE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}")
@@ -118,7 +122,8 @@ def exit_code(rc):
 
 def kill_pid(pid):
     # Linux：SIGTERM，comd 會關閉 bridge 並由 atexit 刪 pidfile。
-    # Windows：等同 TerminateProcess；comd 結束後 bridge 的 stdin 會關閉，bridge.ps1 讀到 EOF 就自行結束並釋放 COM port。
+    # Windows：等同 TerminateProcess，comd 的 stop()／atexit 不會執行；bridge 由 comd 的 Job Object 結束
+    #（加入 job 失敗時，靠 bridge.ps1 讀到 stdin EOF 或寫 stdout 失敗後自行結束），COM port 隨之釋放。
     os.kill(pid, signal.SIGTERM)
 
 
@@ -179,6 +184,8 @@ def detect_tftp_root():
 _children = []
 _port_locks = {}
 _port_locks_lock = threading.Lock()
+_kept = {}                     # com → [comd pid, 最後一次 keep_open 的 time.monotonic()]：受 keep_open 管理的 comd
+_kept_lock = threading.Lock()
 
 
 def port_lock(com):
@@ -341,11 +348,18 @@ def open_fail_hint(com, err):
     return ""
 
 
-def open_port(com, n, baud, tcp, baud_given):
+def open_port(com, n, baud, tcp, baud_given, keep=False):
     with port_lock(com):
         info = daemon_info(com)
         if info:
-            r = {"ok": True, "started": False, "pid": info[0], "tcp": info[1], "baud": info[2]}
+            managed = False
+            if keep:  # 已在執行：只有這個 hub 啟動、已受管理的 comd 才更新時間
+                with _kept_lock:
+                    k = _kept.get(com)
+                    if k and k[0] == info[0]:
+                        k[1] = time.monotonic()
+                        managed = True
+            r = {"ok": True, "started": False, "pid": info[0], "tcp": info[1], "baud": info[2], "keep_open": managed}
             if baud_given and info[2] != baud:
                 r["warning"] = f"comd 目前是 {info[2]} baud，與要求的 {baud} 不同；要改速率請先 com_close"
             return r
@@ -365,11 +379,16 @@ def open_port(com, n, baud, tcp, baud_given):
         p = subprocess.Popen([python_for_child(), COMD, com, "--baud", str(baud), "--port", str(tcp)], **kw)
         out.close()
         _children.append(p)
+        job_add(p, "comd")   # Windows：hub 結束（含關閉視窗、被強制結束）時 comd 與 bridge 一起結束
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
-            if daemon_info(com):
-                log(f"{com} 已啟動 comd pid {p.pid} {baud} baud tcp {tcp}")
-                return {"ok": True, "started": True, "pid": p.pid, "tcp": tcp, "baud": baud}
+            info = daemon_info(com)
+            if info:
+                if keep:  # 以 pidfile 的 pid 為準（python 啟動器可能多一層程序）
+                    with _kept_lock:
+                        _kept[com] = [info[0], time.monotonic()]
+                log(f"{com} 已啟動 comd pid {info[0]} {baud} baud tcp {tcp}" + ("，受 keep_open 管理" if keep else ""))
+                return {"ok": True, "started": True, "pid": info[0], "tcp": tcp, "baud": baud, "keep_open": keep}
             if p.poll() is not None:
                 with open(outpath, "rb") as f:
                     f.seek(start)
@@ -382,6 +401,8 @@ def open_port(com, n, baud, tcp, baud_given):
 
 def close_port(com):
     with port_lock(com):
+        with _kept_lock:  # 要求關閉後就不再受 keep_open 管理
+            _kept.pop(com, None)
         msgs, stuck = [], []
         info = daemon_info(com)
         if info:
@@ -427,6 +448,49 @@ def close_port(com):
         if not msgs:
             return {"ok": True, "message": "comd 未在執行"}
         return {"ok": True, "message": "；".join(msgs) + ("" if stuck else f"，{com} 已釋放")}
+
+
+def keep_open(ports):
+    """回傳 {com: "open"|"closed"}；受管理且仍是同一個 comd 的 port 更新時間。"""
+    res = {}
+    for port in ports:
+        try:
+            com, _ = norm_port(port)
+        except ValueError:
+            continue
+        info = daemon_info(com)
+        with _kept_lock:
+            k = _kept.get(com)
+            if k and info and k[0] == info[0]:
+                k[1] = time.monotonic()
+            elif k:   # comd 已經結束或換了一個
+                _kept.pop(com, None)
+        res[com] = "open" if info else "closed"
+    return res
+
+
+def keep_open_watchdog():
+    """每 15 秒檢查一次：受管理的 port 超過 KEEP_OPEN_TIMEOUT 秒沒收到 keep_open 就關閉。"""
+    while True:
+        time.sleep(15)
+        with _kept_lock:
+            now = time.monotonic()
+            due = [(com, k[0]) for com, k in _kept.items() if now - k[1] > KEEP_OPEN_TIMEOUT]
+        for com, pid in due:
+            info = daemon_info(com)
+            with _kept_lock:
+                k = _kept.get(com)
+                if not k or k[0] != pid or time.monotonic() - k[1] <= KEEP_OPEN_TIMEOUT:
+                    continue   # 剛好收到 keep_open，或已經被關閉／換了 comd
+                _kept.pop(com, None)   # 不論接下來 close 成不成功，都不再重試
+                if not info or info[0] != pid:
+                    continue
+            log(f"{com} keep_open 逾時（超過 {KEEP_OPEN_TIMEOUT:.0f} 秒沒收到），關閉 comd pid {pid}")
+            try:
+                r = close_port(com)
+                log(f"{com} {r.get('message')}")
+            except Exception as e:
+                log(f"{com} keep_open 逾時後關閉失敗: {e!r}")
 
 
 def read_log(com, nbytes):
@@ -490,50 +554,35 @@ out(state="removed")
 
 SSH = shutil.which("ssh")
 _tunnels = []
-_job = None
 
 
-def job_add(proc):
-    """Windows：把 ssh.exe 放進 KILL_ON_JOB_CLOSE 的 Job Object。hub 結束（含關閉視窗、被強制結束）時
-    job handle 關閉，ssh.exe 一定跟著結束。只放 ssh，comd 不放（hub 結束後 comd 要繼續執行）。"""
-    global _job
+_self_job_ok = False   # hub 自己已在 KILL_ON_JOB_CLOSE job 裡（Windows）
+
+
+def job_self():
+    """Windows：hub 啟動時把自己放進 KILL_ON_JOB_CLOSE 的 Job Object（job 還是空的，一定能加入）。
+    之後啟動的子程序（ssh.exe、comd 及 comd 的 bridge）會繼承這個 job；hub 結束（含關閉視窗、被強制結束）時
+    comd 與 bridge 一定跟著結束。ssh.exe 實測（2026-12-18）在 hub 被強制結束時仍可能殘留，原因未明，
+    影響見 README「生命週期」。"""
+    global _self_job_ok
     if not IS_WIN:
         return
-    try:
-        import ctypes
-        from ctypes import wintypes
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        if _job is None:
-            class BASIC(ctypes.Structure):
-                _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
-                            ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
-                            ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
-                            ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
-                            ("SchedulingClass", wintypes.DWORD)]
+    err = kill_on_close_job(None)
+    if err:
+        log(f"hub 無法加入 Job Object，改為逐一指派子程序（hub 被強制結束時 comd 可能殘留）: {err}")
+        return
+    _self_job_ok = True
+    log("hub 已加入 Job Object，hub 結束時 comd／bridge 一起結束")
 
-            class IOC(ctypes.Structure):
-                _fields_ = [(n, ctypes.c_uint64) for n in ("Read", "Write", "Other", "ReadT", "WriteT", "OtherT")]
 
-            class EXT(ctypes.Structure):
-                _fields_ = [("Basic", BASIC), ("Io", IOC), ("ProcessMemoryLimit", ctypes.c_size_t),
-                            ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
-                            ("PeakJobMemoryUsed", ctypes.c_size_t)]
-            k32.CreateJobObjectW.restype = wintypes.HANDLE
-            k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
-            k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
-            h = k32.CreateJobObjectW(None, None)
-            if not h:
-                raise OSError(f"CreateJobObject 失敗（{ctypes.get_last_error()}）")
-            info = EXT()
-            info.Basic.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            if not k32.SetInformationJobObject(h, 9, ctypes.byref(info), ctypes.sizeof(info)):
-                raise OSError(f"SetInformationJobObject 失敗（{ctypes.get_last_error()}）")
-            _job = h
-        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-        if not k32.AssignProcessToJobObject(_job, int(proc._handle)):
-            raise OSError(f"AssignProcessToJobObject 失敗（{ctypes.get_last_error()}）")
-    except Exception as e:
-        log(f"無法把 ssh 加入 Job Object（hub 被強制結束時 ssh.exe 可能殘留）: {e}")
+def job_add(proc, what):
+    """Windows：hub 已在自己的 job 裡時子程序已經繼承，不做事。job_self() 失敗時才退回逐一指派
+    （程序已在外層 job 時，只有 job 還是空的第一次能成功，見 hubclient.kill_on_close_job）。"""
+    if _self_job_ok:
+        return
+    err = kill_on_close_job(proc)
+    if err:
+        log(f"無法把 {what} 加入 Job Object（hub 被強制結束時 {what} 可能殘留）: {err}")
 
 
 def stop_tunnels():
@@ -595,7 +644,7 @@ class Tunnel(threading.Thread):
         except OSError as e:
             return False, f"無法執行 ssh: {e}", 0
         self.proc = p
-        job_add(p)
+        job_add(p, "ssh")
         res = {"fwd_failed": False, "last": ""}
 
         def reader():
@@ -1054,7 +1103,9 @@ class Hub:
             elif cmd == "open":
                 com, n = norm_port(req["port"])
                 baud = int(req.get("baud") or 115200)
-                js.send(open_port(com, n, baud, req.get("tcp_port"), "baud" in req))
+                js.send(open_port(com, n, baud, req.get("tcp_port"), "baud" in req, bool(req.get("keep_open"))))
+            elif cmd == "keep_open":
+                js.send({"ok": True, "ports": keep_open(req.get("ports") or [])})
             elif cmd == "close":
                 com, _ = norm_port(req["port"])
                 js.send(close_port(com))
@@ -1343,6 +1394,7 @@ def main():
 
     os.makedirs(LOGDIR, exist_ok=True)
     _log_file = open(os.path.join(LOGDIR, "comhub.log"), "a", encoding="utf-8")
+    job_self()
     ls = make_listener(addr)
     hub = Hub(addr, root, src, a.max_size << 20, net_addrs=net_addrs, bridge=NetBridge() if use_bridge else None)
 
@@ -1365,6 +1417,7 @@ def main():
         log(f"DUT 網路存取的 NIC2：{ini_nic or '未設定（comhub.ini 的 [net] nic）'}（net_open 時重讀）"
             f"{'，經 netbridge.ps1 連線' if use_bridge else ''}")
     atexit.register(stop_tunnels)
+    threading.Thread(target=keep_open_watchdog, daemon=True).start()
     if hub.bridge:
         atexit.register(hub.bridge.shutdown)
     for host, sock in tunnels:

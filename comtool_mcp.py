@@ -8,13 +8,15 @@
 提供 com_list / com_open / com_send / com_read / com_log / com_close / com_put_file 工具。
 DUT 網路存取（net_open / net_close）：為每個目標在 <repo>/net-<IP>-<port>.sock 監聽（0600），
 curl 用 --unix-socket 連；每條連線請 hub 從 NIC2 連 DUT（hubclient.connect_net），再原樣轉送。
-MCP server 結束時只關閉自己的連線與 net-*.sock，不會結束 comd，也不會關閉 hub 的網路存取。
+keep_open：每 KEEP_OPEN_INTERVAL 秒對開著的 port 送 keep_open 給 hub（hub 太久沒收到就關閉 port）；
+hub 回報 closed，或連續 KEEP_OPEN_MISS 次沒回應時，把該連線標成中斷，下次工具呼叫時回報原因（不自動重開）。
+MCP server 結束時關閉自己的連線與 net-*.sock，並 close 這個 MCP 用 com_open 啟動的 port；不會關閉 hub 的網路存取。
 """
-import collections, ipaddress, json, os, re, socket, stat, sys, threading, time
+import collections, ipaddress, json, os, re, signal, socket, stat, sys, threading, time
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import hubclient  # noqa: E402
-from hubclient import norm_port  # noqa: E402
+from hubclient import KEEP_OPEN_HUB_VERSION, KEEP_OPEN_INTERVAL, KEEP_OPEN_MISS, norm_port  # noqa: E402
 
 BUF_MAX = 1 << 20
 SERVER_INFO = {"name": "comtool", "version": "1.2.0"}
@@ -88,6 +90,7 @@ class Conn:
         self.read_pos = 0      # 已回傳到的絕對位置
         self.last_rx = 0.0
         self.closed = False
+        self.reason = ""       # keep_open 判定中斷的原因
         self.strip = TelnetStripper()
         if early:
             self.buf += self.strip.feed(early)
@@ -166,6 +169,19 @@ class Conn:
             out = f"[緩衝區已滿，略過 {skipped} bytes]\n" + out
         return out
 
+    def mark_broken(self, reason):
+        """keep_open 判定 port 已關閉或 hub 沒回應：記下原因並中斷連線。"""
+        with self.cv:
+            if self.closed:
+                return
+            self.reason = reason
+            self.closed = True
+            self.cv.notify_all()
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
     def close(self):
         try:
             self.sock.close()
@@ -174,14 +190,16 @@ class Conn:
 
 
 conns = {}
+started_here = set()   # 這個 MCP 用 com_open 啟動的 port；MCP 結束時 close
 
 
 def get_conn(com):
     c = conns.get(com)
     if c and c.closed:
         c.close()
-        conns.pop(com, None)
-        raise RuntimeError(f"{com} 的連線已中斷（comd 已結束，或 SSH 斷線），請重新 com_open")
+        if conns.get(com) is c:
+            conns.pop(com, None)
+        raise RuntimeError((c.reason or f"{com} 的連線已中斷（comd 已結束，或 SSH 斷線）") + "，請重新 com_open")
     if not c:
         raise RuntimeError(f"{com} 尚未開啟，請先呼叫 com_open")
     return c
@@ -325,9 +343,42 @@ def t_com_list(args):
     return "\n".join(res)
 
 
+def keep_open_loop():
+    """每 KEEP_OPEN_INTERVAL 秒對開著的 port 送 keep_open。只標記送出當時的 Conn，不會誤標之後重開的連線。"""
+    fails = 0
+    while True:
+        time.sleep(KEEP_OPEN_INTERVAL)
+        snap = {com: c for com, c in list(conns.items()) if not c.closed}
+        if not snap:
+            fails = 0
+            continue
+        try:
+            resp, _ = hubclient.request({"cmd": "keep_open", "ports": sorted(snap)}, timeout=15)
+        except Exception as e:
+            fails += 1
+            log(f"keep_open 沒有回應（第 {fails} 次）: {e}")
+            if fails >= KEEP_OPEN_MISS:
+                for com, c in snap.items():
+                    c.mark_broken(f"連續 {KEEP_OPEN_MISS} 次沒收到 hub 的 keep_open 回應（hub 未執行或 SSH tunnel 斷線；"
+                                  f"最後的錯誤：{e}），hub 可能已關閉 {com}")
+                fails = 0
+            continue
+        fails = 0
+        for com, st in (resp.get("ports") or {}).items():
+            if st == "closed" and com in snap:
+                log(f"hub 回報 {com} 已關閉")
+                snap[com].mark_broken(f"hub 回報 {com} 已關閉（comd 已結束）")
+
+
+_keep_open_thread = None
+
+
 def t_com_open(args):
+    global _keep_open_thread
     com, _ = norm_port(args["port"])
-    req = {"cmd": "open", "port": com, "baud": int(args.get("baud", 115200))}
+    _, greet = hubclient.request({"cmd": "info"})
+    hubclient.require_version(greet, KEEP_OPEN_HUB_VERSION, "keep_open（COM port 自動釋放）")
+    req = {"cmd": "open", "port": com, "baud": int(args.get("baud", 115200)), "keep_open": True}
     if "baud" not in args:
         del req["baud"]
     if args.get("tcp_port"):
@@ -335,9 +386,12 @@ def t_com_open(args):
     resp, greet = hubclient.request(req, timeout=30)
     tcp = resp["tcp"]
     if resp.get("started"):
+        started_here.add(com)
         msg = [f"已啟動 comd（pid {resp['pid']}, {resp['baud']} baud, tcp {tcp}）"]
     else:
         msg = [f"comd 已在執行（pid {resp['pid']}, {resp['baud']} baud, tcp {tcp}）"]
+    if not resp.get("keep_open"):
+        msg.append("注意：這個 comd 不是這個 hub 啟動的（手動執行，或上一個 hub 留下的），不會自動關閉，用完要 com_close")
     if resp.get("warning"):
         msg.append("注意：" + resp["warning"])
     old = conns.pop(com, None)
@@ -345,12 +399,17 @@ def t_com_open(args):
         old.close()
     sock, early, _ = hubclient.attach(com)
     conns[com] = Conn(com, sock, early)
+    if _keep_open_thread is None:
+        _keep_open_thread = threading.Thread(target=keep_open_loop, daemon=True)
+        _keep_open_thread.start()
     where = "本機 Windows 上" if greet.get("platform") == "windows" else "WSL 或 Windows 上"
     msg.append(f"MCP 已連線；{where}的 PuTTY/telnet 可同時連 127.0.0.1 {tcp}")
     return "\n".join(msg)
 
 
-def _fmt(status, secs, out):
+def _fmt(status, secs, out, c=None):
+    if status == "closed" and c is not None and c.reason:
+        out = f"[{c.reason}，請重新 com_open]\n" + out
     return f"[{status} {secs:.2f}s]\n{out}"
 
 
@@ -367,7 +426,7 @@ def t_com_send(args):
         since = c.end
     c.send(data)
     status, secs = c.wait(since, args.get("expect"), timeout, idle)
-    return _fmt(status, secs, c.take(args.get("strip_ansi", True)))
+    return _fmt(status, secs, c.take(args.get("strip_ansi", True)), c)
 
 
 def t_com_read(args):
@@ -380,7 +439,7 @@ def t_com_read(args):
         with c.cv:
             since = c.read_pos
         status, secs = c.wait(since, expect, timeout, None)
-    return _fmt(status, secs, c.take(args.get("strip_ansi", True)))
+    return _fmt(status, secs, c.take(args.get("strip_ansi", True)), c)
 
 
 def t_com_log(args):
@@ -401,6 +460,7 @@ def t_com_close(args):
         c.close()
         msg.append("已中斷 MCP 連線")
     if args.get("stop_daemon", True):
+        started_here.discard(com)
         resp, _ = hubclient.request({"cmd": "close", "port": com})
         msg.append(resp["message"])
     return "\n".join(msg) or "沒有需要關閉的連線"
@@ -472,7 +532,8 @@ TOOLS = [
      "列出 hub 所在 Windows 的 COM port，以及各 port 的 comd 執行狀態與 MCP 連線狀態；第一行是 hub 的位置與 TFTP 根目錄。",
      {"type": "object", "properties": {}}),
     ("com_open", t_com_open,
-     "開啟 COM port：comd 沒在執行就由 hub 啟動它，然後建立 MCP 的持續連線。comd 會一直執行到 com_close，"
+     "開啟 COM port：comd 沒在執行就由 hub 啟動它，然後建立 MCP 的持續連線。comd 會執行到 com_close、"
+     "這個 MCP 結束，或 hub 約 3.5 分鐘沒收到 MCP 的 keep_open（每 60 秒自動送）；"
      "hub 所在的機器上 PuTTY/telnet 可同時連 127.0.0.1 7000+N。",
      {"type": "object", "required": ["port"], "properties": {
          "port": PORT,
@@ -577,21 +638,42 @@ def handle(req):
         reply(mid, error={"code": -32601, "message": f"method not found: {method}"})
 
 
-def main():
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            req = json.loads(line)
-        except json.JSONDecodeError:
-            reply(None, error={"code": -32700, "message": "parse error"})
-            continue
-        for r in (req if isinstance(req, list) else [req]):
-            handle(r)
-    for c in conns.values():
+def shutdown():
+    """關閉自己的連線與 net-*.sock，並 close 這個 MCP 啟動的 port。close 只等 3 秒：
+    hub 收到請求後即使 MCP 已斷線，也會把 close 做完。"""
+    for c in list(conns.values()):
         c.close()
     close_listeners()
+    for com in sorted(started_here):
+        try:
+            resp, _ = hubclient.request({"cmd": "close", "port": com}, timeout=3)
+            log(f"MCP 結束，已關閉 {com}: {resp.get('message')}")
+        except Exception as e:
+            log(f"MCP 結束，已送出 {com} 的 close（{e}）")
+    started_here.clear()
+
+
+def main():
+    def on_signal(*_):
+        raise SystemExit(0)
+    signal.signal(signal.SIGTERM, on_signal)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, on_signal)
+    try:
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                req = json.loads(line)
+            except json.JSONDecodeError:
+                reply(None, error={"code": -32700, "message": "parse error"})
+                continue
+            for r in (req if isinstance(req, list) else [req]):
+                handle(r)
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)   # 收尾時不要再被打斷
+        shutdown()
 
 
 if __name__ == "__main__":

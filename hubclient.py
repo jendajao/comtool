@@ -28,6 +28,11 @@ class NetError(HubError):
 
 
 NET_HUB_VERSION = 2   # hub 協定 2 起支援 net_open／net_close／connect
+KEEP_OPEN_HUB_VERSION = 3   # hub 協定 3 起支援 keep_open（open 的 keep_open 參數與 keep_open 請求）
+# MCP 每 KEEP_OPEN_INTERVAL 秒對開著的 port 送一次 keep_open；hub 超過 KEEP_OPEN_INTERVAL × (KEEP_OPEN_MISS + 0.5)
+# 秒沒收到就關閉 port（多留半個間隔吸收請求延遲），MCP 連續 KEEP_OPEN_MISS 次沒收到回應就把連線標成中斷
+KEEP_OPEN_INTERVAL = 60
+KEEP_OPEN_MISS = 3
 
 
 # ---------------------------------------------------------------- 協定（hub 與 client 共用）
@@ -322,11 +327,11 @@ def attach(com):
     return js.sock, js.take_buf(), greet
 
 
-def require_version(greet, need):
+def require_version(greet, need, feature="DUT 網路存取"):
     v = greet.get("version", 1)
     if not isinstance(v, int) or v < need:
         where = "本機 Windows" if greet.get("platform") == "windows" else greet.get("platform", "?")
-        raise HubError(f"{where} 的 comhub.py 是舊版（協定 {v}，需要 {need} 以上），不支援 DUT 網路存取。"
+        raise HubError(f"{where} 的 comhub.py 是舊版（協定 {v}，需要 {need} 以上），不支援 {feature}。"
                        "SSH 模式請重新把 repo 複製到 Windows（INSTALL.md W1），再關閉並重新雙擊 start_comtool.bat；"
                        "WSL 模式請結束 comhub.py 的 process，下次會自動啟動新版。")
 
@@ -400,3 +405,61 @@ def put_file(path, name=None):
     resp["secs"] = time.monotonic() - t0
     resp["src"] = path
     return resp
+
+
+# ---------------------------------------------------------------- Windows Job Object（comhub、comd 共用）
+_job = None
+
+
+def kill_on_close_job(proc=None):
+    """Windows：把 proc（subprocess.Popen；None 表示目前這個程序）放進這個程序的 KILL_ON_JOB_CLOSE Job Object。
+    這個程序結束時（含被強制結束、關閉視窗），job handle 由系統關閉，job 內的程序與它們之後啟動的子程序一定跟著結束。
+    回傳 None 表示成功（非 Windows 不做事），失敗回傳錯誤訊息。巢狀 job 需要 Windows 8 以上。
+
+    注意：程序已屬於某個 job（例如啟動 hub 的環境建立的）時，只能加入空的 job 或它原有階層內的 job，
+    否則失敗（錯誤 5）。所以 hub 啟動時把自己放進去（job 還是空的），子程序自動繼承，不逐一指派；
+    comd 只有一個 bridge，指派時 job 還是空的，可以直接指派。"""
+    global _job
+    if not IS_WIN:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        if _job is None:
+            class BASIC(ctypes.Structure):
+                _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+                            ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                            ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+                            ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD),
+                            ("SchedulingClass", wintypes.DWORD)]
+
+            class IOC(ctypes.Structure):
+                _fields_ = [(n, ctypes.c_uint64) for n in ("Read", "Write", "Other", "ReadT", "WriteT", "OtherT")]
+
+            class EXT(ctypes.Structure):
+                _fields_ = [("Basic", BASIC), ("Io", IOC), ("ProcessMemoryLimit", ctypes.c_size_t),
+                            ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                            ("PeakJobMemoryUsed", ctypes.c_size_t)]
+            k32.CreateJobObjectW.restype = wintypes.HANDLE
+            k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+            k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+            h = k32.CreateJobObjectW(None, None)
+            if not h:
+                raise OSError(f"CreateJobObject 失敗（{ctypes.get_last_error()}）")
+            info = EXT()
+            info.Basic.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not k32.SetInformationJobObject(h, 9, ctypes.byref(info), ctypes.sizeof(info)):
+                raise OSError(f"SetInformationJobObject 失敗（{ctypes.get_last_error()}）")
+            _job = h
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        if proc is None:
+            k32.GetCurrentProcess.restype = wintypes.HANDLE
+            target = k32.GetCurrentProcess()
+        else:
+            target = int(proc._handle)
+        if not k32.AssignProcessToJobObject(_job, target):
+            raise OSError(f"AssignProcessToJobObject 失敗（{ctypes.get_last_error()}）")
+    except Exception as e:
+        return str(e)
+    return None
